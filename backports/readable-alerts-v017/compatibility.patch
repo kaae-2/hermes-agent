@@ -1,0 +1,436 @@
+diff --git a/cli.py b/cli.py
+index 6367fea87a3efdb7ee1220cefaf02eb2945daf86..efb51f62b3cc141350cd9ab9328826e2e53e20a3 100644
+--- a/cli.py
++++ b/cli.py
+@@ -3440,6 +3440,15 @@ def save_config_value(key_path: str, value: any) -> bool:
+ # HermesCLI Class
+ # ============================================================================
+ 
++class _CompletionInput(str):
++    """Keep the scrollback notice separate from the queued agent prompt."""
++
++    def __new__(cls, prompt: str, notice: str):
++        value = super().__new__(cls, prompt)
++        value.notice = notice
++        return value
++
++
+ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
+     """
+     Interactive CLI for the Hermes Agent.
+@@ -5315,10 +5324,18 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
+ 
+         return paste_ref_re.sub(_expand_ref, text)
+ 
++    def _queue_background_notifications(self) -> None:
++        from tools.process_registry import format_process_notification, process_registry
++
++        for evt, prompt in process_registry.drain_notifications():
++            if evt.get("type", "completion") in ("completion", "async_delegation"):
++                prompt = _CompletionInput(prompt, format_process_notification(evt, audience="user"))
++            self._pending_input.put(prompt)
++
+     def _print_user_message_preview(self, user_input: str) -> None:
+         """Render a user message using the normal chat scrollback style."""
+         ChatConsole().print(f"[{_accent_hex()}]{'─' * 40}[/]")
+-        text = str(user_input or "")
++        text = user_input.notice if isinstance(user_input, _CompletionInput) else str(user_input or "")
+         if "\n" in text:
+             ChatConsole().print(self._format_submitted_user_message_preview(text))
+         else:
+@@ -14645,9 +14662,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
+                             # Check for background process notifications (completions
+                             # and watch pattern matches) while agent is idle.
+                             try:
+-                                from tools.process_registry import process_registry
+-                                for _evt, _synth in process_registry.drain_notifications():
+-                                    self._pending_input.put(_synth)
++                                self._queue_background_notifications()
+                             except Exception:
+                                 pass
+                         continue
+@@ -14655,6 +14670,11 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
+                     if not user_input:
+                         continue
+ 
++                    completion_input = None
++                    if isinstance(user_input, _CompletionInput):
++                        completion_input = user_input
++                        user_input = str(user_input)
++
+                     # The user has typed and submitted something, so any
+                     # post-resize transient suppression should end here.
+                     self._status_bar_suppressed_after_resize = False
+@@ -14731,7 +14751,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
+                     if paste_refs:
+                         user_input = self._expand_paste_references(user_input)
+                     print()
+-                    self._print_user_message_preview(user_input)
++                    self._print_user_message_preview(completion_input or user_input)
+                     
+                     # Show image attachment count
+                     if submit_images:
+@@ -14798,9 +14818,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
+                         # Drain process notifications (completions + watch matches)
+                         # that arrived while the agent was running.
+                         try:
+-                            from tools.process_registry import process_registry
+-                            for _evt, _synth in process_registry.drain_notifications():
+-                                self._pending_input.put(_synth)
++                            self._queue_background_notifications()
+                         except Exception:
+                             pass  # Non-fatal — don't break the main loop
+ 
+diff --git a/gateway/run.py b/gateway/run.py
+index 6cd4c7b671db2dee88be331398983cf5cd6867d5..70caadaffb534749196b995b86b1f5d886ed7aa4 100644
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -2310,7 +2310,7 @@ def _format_gateway_process_notification(evt: dict) -> "str | None":
+         return text
+ 
+     if evt_type == "async_delegation":
+-        # Reuse the shared rich formatter (self-contained task-source block).
++        # This is an agent turn, not a direct platform send.
+         from tools.process_registry import format_process_notification
+         return format_process_notification(evt)
+ 
+@@ -14049,12 +14049,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+         Auto-removes when the process exits or is killed.
+ 
+         Notification mode (from ``display.background_process_notifications``):
+-          - ``all``    — running-output updates + final message
+-          - ``result`` — final completion message only
+-          - ``error``  — final message only when exit code != 0
++          - ``all``    — running-output updates + completion status
++          - ``result`` — completion status only
++          - ``error``  — completion status only when exit code != 0
+           - ``off``    — no messages at all
+         """
+-        from tools.process_registry import process_registry
++        from tools.process_registry import format_process_notification, process_registry
+ 
+         session_id = watcher["session_id"]
+         interval = watcher["check_interval"]
+@@ -14095,35 +14095,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+             last_output_len = current_output_len
+ 
+             if session.exited:
++                status_event = {
++                    "type": "completion",
++                    "session_id": session_id,
++                    "exit_code": session.exit_code,
++                    "completion_reason": getattr(session, "completion_reason", "exited"),
++                }
+                 # --- Agent-triggered completion: inject synthetic message ---
+                 # Skip if the agent already consumed the result via wait/log.
+                 # poll() is read-only and intentionally does NOT mark consumed
+                 # (#10156) — a status check must not suppress this delivery turn.
+-                from tools.process_registry import format_process_notification, process_registry as _pr_check
+-                if agent_notify and not _pr_check.is_completion_consumed(session_id):
+-                    from tools.ansi_strip import strip_ansi
+-                    _raw = strip_ansi(session.output_buffer) if session.output_buffer else ""
+-                    # Truncate at line boundaries so notifications never start
+-                    # mid-line (fixes #23284). Keep the last ~2000 chars but
+-                    # snap to the nearest preceding newline, then prepend a
+-                    # truncation marker when output was cut.
+-                    _LIMIT = 2000
+-                    if len(_raw) > _LIMIT:
+-                        _tail = _raw[-_LIMIT:]
+-                        _nl = _tail.find("\n")
+-                        _tail = _tail[_nl + 1:] if _nl != -1 else _tail
+-                        _out = f"[… output truncated — showing last {len(_tail)} chars]\n{_tail}"
+-                    else:
+-                        _out = _raw
+-                    synth_text = format_process_notification({
+-                        "type": "completion",
+-                        "session_id": session_id,
+-                        "command": session.command,
+-                        "exit_code": session.exit_code,
+-                        "completion_reason": getattr(session, "completion_reason", "exited"),
+-                        "termination_source": getattr(session, "termination_source", ""),
+-                        "output": _out,
+-                    })
++                if agent_notify and not process_registry.is_completion_consumed(session_id):
++                    synth_text = format_process_notification(status_event)
+                     if not synth_text:
+                         break
+                     source = self._build_process_event_source({
+@@ -14175,16 +14158,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
+                     or (notify_mode == "error" and session.exit_code not in {0, None})
+                 )
+                 if should_notify:
+-                    new_output = session.output_buffer[-1000:] if session.output_buffer else ""
+-                    if new_output:
+-                        from agent.redact import redact_terminal_output
+-                        new_output = redact_terminal_output(
+-                            new_output, getattr(session, "command", "") or ""
+-                        )
+-                    message_text = (
+-                        f"[Background process {session_id} finished with exit code {session.exit_code}~ "
+-                        f"Here's the final output:\n{new_output}]"
+-                    )
++                    message_text = format_process_notification(status_event, audience="user")
+                     adapter = None
+                     for p, a in self.adapters.items():
+                         if p.value == platform_name:
+diff --git a/tools/process_registry.py b/tools/process_registry.py
+index dd887374ec2920c4365d4fbf570d1b020d13daea..397cf2153c6bc6e72ee61633ab1614aaa0d38407 100644
+--- a/tools/process_registry.py
++++ b/tools/process_registry.py
+@@ -33,6 +33,7 @@ import json
+ import logging
+ import os
+ import platform
++import re
+ import shlex
+ import signal
+ import subprocess
+@@ -1904,46 +1905,42 @@ class ProcessRegistry:
+ process_registry = ProcessRegistry()
+ 
+ 
+-def _format_age(seconds: float) -> str:
+-    """Human-friendly elapsed string ('18m', '2h3m', '45s')."""
+-    try:
+-        s = int(max(0, seconds))
+-    except (TypeError, ValueError):
+-        return "?"
+-    if s < 60:
+-        return f"{s}s"
+-    m, s = divmod(s, 60)
+-    if m < 60:
+-        return f"{m}m" if s == 0 else f"{m}m{s}s"
+-    h, m = divmod(m, 60)
+-    return f"{h}h" if m == 0 else f"{h}h{m}m"
++def _completion_id(value) -> str:
++    # Completion notices must not interpolate arbitrary payload text as a handle.
++    return value if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value) else "unknown"
++
++
++def _delegation_verdict(result: dict) -> str:
++    status = result.get("status")
++    if status in ("completed", "success"):
++        if result.get("truncated") or result.get("exit_reason") == "max_iterations":
++            return "incomplete"
++        return "succeeded"
++    return {
++        "error": "failed", "failed": "failed", "timeout": "timed out", "stalled": "stalled",
++        "interrupted": "cancelled", "cancelled": "cancelled", "canceled": "cancelled",
++    }.get(status, "outcome unknown")
++
++
++def _format_delegation_notice(evt: dict) -> str:
++    deleg_id = _completion_id(evt.get("delegation_id"))
++    results = evt.get("results")
++    if not results:
++        return f"Background delegation {deleg_id}: {_delegation_verdict(evt)}."
++    succeeded = sum(_delegation_verdict(result) == "succeeded" for result in results)
++    return f"Background delegation {deleg_id}: {succeeded} of {len(results)} succeeded."
+ 
+ 
+ def _format_async_delegation(evt: dict) -> str:
+-    """Format an async-delegation completion into a self-contained re-injection.
+-
+-    Carries the FULL original task source (goal, the context the parent
+-    supplied, toolsets, role, model) plus dispatch time, status, and the
+-    complete result summary. When this re-enters the conversation the agent
+-    may be deep in unrelated context and won't remember why the subagent
+-    existed, so the block is written to stand entirely on its own — enough to
+-    use the result OR re-dispatch if the world has moved on.
+-    """
+-    import time as _time
+-
+-    deleg_id = evt.get("delegation_id", "unknown")
+-    goal = evt.get("goal", "") or ""
+-    context = evt.get("context")
+-    toolsets = evt.get("toolsets")
+-    role = evt.get("role") or "leaf"
+-    model = evt.get("model") or "?"
++    """Pass complete child summaries to the parent without rendering dispatch metadata."""
++    deleg_id = _completion_id(evt.get("delegation_id"))
+     status = evt.get("status") or "completed"
+     summary = evt.get("summary")
+     error = evt.get("error")
+-    api_calls = evt.get("api_calls", 0)
+-    duration = evt.get("duration_seconds", "?")
+-    dispatched_at = evt.get("dispatched_at")
+-    completed_at = evt.get("completed_at") or _time.time()
++    reply_note = (
++        "Use the child result as agent context. If you update the user, give the useful "
++        "outcome briefly; do not quote raw commands, logs, or error traces."
++    )
+ 
+     # ----- Batch (fan-out) completion: consolidated multi-task block -----
+     # A whole delegate_task fan-out dispatched as one background unit finishes
+@@ -1952,26 +1949,12 @@ def _format_async_delegation(evt: dict) -> str:
+     batch_results = evt.get("results")
+     if evt.get("is_batch") or isinstance(batch_results, list):
+         results = batch_results or []
+-        goals = evt.get("goals") or []
+-        n = len(results) if results else len(goals)
+-        total_dur = evt.get("total_duration_seconds", duration)
++        n = len(results)
+         lines = [
+             f"[ASYNC DELEGATION BATCH COMPLETE — {deleg_id}]",
+-            f"A background fan-out of {n} subagent(s) you dispatched earlier "
+-            "has finished. All ran in parallel and waited on each other; their "
+-            "consolidated results are below. You may have moved on since "
+-            "dispatching — act on these or re-dispatch if things have changed.",
+-            "",
++            _format_delegation_notice(evt),
++            reply_note,
+         ]
+-        if isinstance(dispatched_at, (int, float)):
+-            ts = _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(dispatched_at))
+-            age = f" ({_format_age(completed_at - dispatched_at)} ago)"
+-            lines.append(f"Dispatched: {ts}{age}")
+-        if context:
+-            lines.append(f"Context you provided: {context}")
+-        if toolsets:
+-            lines.append(f"Toolsets: {', '.join(toolsets)}")
+-        lines.append(f"Role: {role}   Model: {model}   Total duration: {total_dur}s")
+         if error and not results:
+             lines.append("--- ERROR ---")
+             lines.append(f"The batch did not complete successfully: {error}")
+@@ -1981,19 +1964,8 @@ def _format_async_delegation(evt: dict) -> str:
+             r_status = r.get("status", "?")
+             r_summary = r.get("summary")
+             r_error = r.get("error")
+-            r_goal = goals[idx] if idx < len(goals) else r.get("goal", "")
+-            icon = "✓" if r_status in ("completed", "success") else "✗"
+             lines.append("")
+-            header = f"--- {icon} TASK {idx + 1}/{n}"
+-            if r_goal:
+-                header += f": {r_goal}"
+-            header += f"  (status={r_status}"
+-            if r.get("api_calls"):
+-                header += f", api_calls={r['api_calls']}"
+-            if r.get("duration_seconds") is not None:
+-                header += f", {r['duration_seconds']}s"
+-            header += ") ---"
+-            lines.append(header)
++            lines.append(f"--- TASK {idx + 1}/{n} ({_delegation_verdict(r)}) ---")
+             if r_status in ("completed", "success") and r_summary:
+                 lines.append(r_summary)
+             elif r_summary:
+@@ -2009,28 +1981,12 @@ def _format_async_delegation(evt: dict) -> str:
+                 )
+         return "\n".join(lines)
+ 
+-    age = ""
+-    if isinstance(dispatched_at, (int, float)):
+-        age = f" ({_format_age(completed_at - dispatched_at)} ago)"
+-
+     lines = [
+         f"[ASYNC DELEGATION COMPLETE — {deleg_id}]",
+-        "A background subagent you dispatched earlier has finished. You may "
+-        "have moved on since dispatching it; the full task source is below so "
+-        "you can act on the result or re-dispatch if things have changed.",
+-        "",
++        _format_delegation_notice(evt),
++        reply_note,
++        "--- RESULT ---",
+     ]
+-    if isinstance(dispatched_at, (int, float)):
+-        ts = _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(dispatched_at))
+-        lines.append(f"Dispatched: {ts}{age}")
+-    lines.append(f"Original goal: {goal}")
+-    if context:
+-        lines.append(f"Context you provided: {context}")
+-    if toolsets:
+-        lines.append(f"Toolsets: {', '.join(toolsets)}")
+-    lines.append(f"Role: {role}   Model: {model}")
+-    lines.append(f"Status: {status}   API calls: {api_calls}   Duration: {duration}s")
+-    lines.append("--- RESULT ---")
+     if status in ("completed", "success") and summary:
+         lines.append(summary)
+     elif status == "interrupted":
+@@ -2053,11 +2009,12 @@ def _format_async_delegation(evt: dict) -> str:
+     return "\n".join(lines)
+ 
+ 
+-def format_process_notification(evt: dict) -> "str | None":
+-    """Format a process notification event into a [IMPORTANT: ...] message.
++def format_process_notification(evt: dict, *, audience: str = "agent") -> "str | None":
++    """Render a queue event as a synthetic turn or a user notice.
+ 
+     Handles completion events (notify_on_complete), watch pattern matches,
+-    and watch disabled events from the unified completion_queue.
++    and watch disabled events from the unified completion_queue. Explicit
++    watches retain their matched output for either audience.
+     """
+     evt_type = evt.get("type", "completion")
+     _sid = evt.get("session_id", "unknown")
+@@ -2082,30 +2039,26 @@ def format_process_notification(evt: dict) -> "str | None":
+         return text
+ 
+     if evt_type == "async_delegation":
+-        return _format_async_delegation(evt)
+-
+-    _exit = evt.get("exit_code", "?")
+-    _out = evt.get("output", "")
+-    _reason = evt.get("completion_reason") or "exited"
+-    _source = evt.get("termination_source") or ""
+-    _signal = ""
+-    if _exit in {-15, 143, "-15", "143"}:
+-        _signal = ", SIGTERM"
+-    if _reason == "killed":
+-        _status = f"terminated by {_source or 'Hermes'}"
+-    elif _reason == "lost":
+-        _status = "marked lost because the process backend disappeared"
+-    elif _reason == "failed_start":
+-        _status = "failed to start"
+-    elif _exit == 0:
+-        _status = "completed normally"
++        return _format_async_delegation(evt) if audience == "agent" else _format_delegation_notice(evt)
++
++    code = evt.get("exit_code")
++    reason = evt.get("completion_reason")
++    if reason == "killed":
++        status = "cancelled"
++    elif reason == "lost":
++        status = "was lost (process backend disappeared)"
++    elif reason == "failed_start":
++        status = "failed to start"
++    elif type(code) is int:
++        status = "completed normally" if code == 0 else f"failed (exit code {code})"
+     else:
+-        _status = "exited"
++        status = "ended (exit status unavailable)"
++    notice = f"Background process {_completion_id(_sid)} {status}."
++    if audience != "agent":
++        return f"{notice} Use this ID to look up logs."
+     return (
+-        f"[IMPORTANT: Background process {_sid} {_status} "
+-        f"(exit code {_exit}{_signal}).\n"
+-        f"Command: {_cmd}\n"
+-        f"Output:\n{_out}]"
++        f"[IMPORTANT: {notice} Use the process tool to inspect logs if needed. "
++        "Report the outcome without quoting the command or raw output.]"
+     )
+ 
+ 
+diff --git a/tui_gateway/server.py b/tui_gateway/server.py
+index 5ac8591f0a7b52440851a9b398fd0927b43f6c0a..d5dc6950c4debd37c6c6cb153f150e8b62cde6eb 100644
+--- a/tui_gateway/server.py
++++ b/tui_gateway/server.py
+@@ -8271,7 +8271,8 @@ def _notification_poller_loop(
+         # visible independently.
+         _dedup_key = _notification_event_dedup_key(evt)
+         if _dedup_key not in _emitted:
+-            _emit("status.update", sid, {"kind": "process", "text": text})
++            notice = format_process_notification(evt, audience="user")
++            _emit("status.update", sid, {"kind": "process", "text": notice})
+             _emitted.add(_dedup_key)
+ 
+         with session["history_lock"]:
+@@ -8314,7 +8315,8 @@ def _notification_poller_loop(
+ 
+         _dedup_key = _notification_event_dedup_key(evt)
+         if _dedup_key not in _emitted:
+-            _emit("status.update", sid, {"kind": "process", "text": text})
++            notice = format_process_notification(evt, audience="user")
++            _emit("status.update", sid, {"kind": "process", "text": notice})
+             _emitted.add(_dedup_key)
+ 
+         with session["history_lock"]:
