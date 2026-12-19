@@ -12,7 +12,7 @@ RUN npm ci --workspace web --prefer-offline --no-audit
 
 COPY web/ web/
 
-RUN cd web && npm run build
+RUN cd web && npm test -- src/lib/api.test.ts && npm run build
 
 FROM nousresearch/hermes-agent@sha256:23c880e74ba785f7a6a39455a712bf2a1d4c798d63aa29034919a1464383c68f
 

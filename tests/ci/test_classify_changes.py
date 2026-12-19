@@ -57,6 +57,9 @@ def _lanes(python=False, caprover=False, backport=False, frontend=False, site=Fa
 
 
 CASES = {
+    "overlay pins": (["deploy/overlay.json"], _lanes(caprover=True, backport=True)),
+    "CapRover packaging": (["deploy/package.py"], _lanes(caprover=True, scan=True)),
+    "CapRover probe": (["deploy/verify.sh"], _lanes(caprover=True)),
     "CapRover descriptor": (["captain-definition"], _lanes(docker_meta=True, caprover=True)),
     "CapRover build": (["Dockerfile.caprover"], _lanes(docker_meta=True, caprover=True)),
     "CapRover web": (["web/src/x.ts"], _lanes(frontend=True, caprover=True)),

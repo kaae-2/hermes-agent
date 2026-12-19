@@ -1,0 +1,11 @@
+{
+  "dashboard": {
+    "upstream": "acc614e72fa6b635a19e5eddbc29ed147147a090",
+    "context_sha256": "02763dfd9633409a380deb817a5213b56553047eb5ccec30108c3f345faf38a9"
+  },
+  "readable_alerts_v017": {
+    "upstream": "41c85fb9469bbde7c5446cc5386b2e2438936fb5",
+    "patch_sha256": "427f3369608c772395e706a2cbfef9a9462a9ff07160a4ac1f1cdca8f134b0ab",
+    "public_output_manifest_sha256": "9383de9d1cd252d205238f0de79b488ae07ca5e10bc75b078168c2aa08b85f37"
+  }
+}

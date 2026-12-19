@@ -65,9 +65,10 @@ unmodified and outside the commit.
 
 ## Public compatibility check
 
-Run `bash backports/readable-alerts-v017/verify.sh public` with Git and uv.
-CI applies the patch to an unmodified checkout of the public v0.17 support
-commit above, verifies `PUBLIC-OUTPUT-SHA256` and runs the offline alert
-tests. The original deployed inputs differed in `cli.py` and `gateway/run.py`.
+Run `bash backports/readable-alerts-v017/verify.sh public` with Git, jq,
+sha256sum and uv. The [overlay lock](../../deploy/overlay.json) pins the public
+source commit, patch and output manifest. CI checks the patch against this
+clean base, verifies all four outputs and reverse application, then runs the
+offline alert tests. The original deployed inputs differed in `cli.py` and `gateway/run.py`.
 Keep the staged-input checks and their separate `OUTPUT-SHA256` for exact
 deployment verification.

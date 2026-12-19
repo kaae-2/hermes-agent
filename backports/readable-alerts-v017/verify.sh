@@ -15,14 +15,26 @@ lab=$(mktemp -d "$root/.rk1-alert-verify.XXXXXXXX")
 trap 'rm -rf -- "$lab"' EXIT
 mkdir "$lab/old" "$lab/home" "$lab/profile" "$lab/tmp"
 old="$lab/old"
-base=41c85fb9469bbde7c5446cc5386b2e2438936fb5
-if [[ "$phase" == public ]] && ! git -C "$root" cat-file -e "$base^{commit}" 2>/dev/null; then
-    git -C "$root" fetch --no-tags --depth=1 origin "$base"
+if [[ "$phase" == public ]]; then
+    lock="$root/deploy/overlay.json"
+    base=$(jq -er '.readable_alerts_v017.upstream | select(test("^[0-9a-f]{40}$"))' "$lock")
+    (
+        cd "$artifact"
+        jq -er '.readable_alerts_v017 |
+            (.patch_sha256 + "  compatibility.patch"),
+            (.public_output_manifest_sha256 + "  PUBLIC-OUTPUT-SHA256")' "$lock" |
+            sha256sum --strict -c -
+        diff -u <(printf '%s\n' "${target[@]}") <(cut -c67- PUBLIC-OUTPUT-SHA256)
+    )
+    if ! git -C "$root" cat-file -e "$base^{commit}" 2>/dev/null; then
+        git -C "$root" fetch --no-tags --depth=1 origin "$base"
+    fi
+else
+    # The staged-input receipt retains its original support commit.
+    base=41c85fb9469bbde7c5446cc5386b2e2438936fb5
 fi
 git -C "$root" archive "$base" | tar -xf - -C "$old"
-if [[ "$phase" == public ]]; then
-    (cd "$old" && uv sync --frozen --extra dev --no-install-project --python 3.12)
-else
+if [[ "$phase" != public ]]; then
     test -x "$root/.venv/bin/python"
     (cd "$input" && sha256sum --strict -c SOURCE-SHA256)
     (cd "$input" && cp --parents -- "${target[@]}" "$old")
@@ -42,6 +54,8 @@ if [[ "$phase" != red ]]; then
     git -C "$old" apply --whitespace=error-all "$patch"
     if [[ "$phase" == public ]]; then
         (cd "$old" && sha256sum --strict -c "$artifact/PUBLIC-OUTPUT-SHA256")
+        git -C "$old" apply --reverse --check --whitespace=error-all "$patch"
+        (cd "$old" && uv sync --frozen --extra dev --no-install-project --python 3.12)
     else
         (cd "$old" && sha256sum --strict -c "$artifact/OUTPUT-SHA256")
     fi

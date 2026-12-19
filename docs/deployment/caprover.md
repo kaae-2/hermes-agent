@@ -9,15 +9,64 @@ Hermes Agent is a terminal-capable personal agent. Treat dashboard or API access
 as admin-equivalent access to the container's `/opt/data` volume and to any
 tools, credentials, skills, plugins, or messaging platforms configured there.
 
-## Files in this repo
+## Build a verified deployment package
 
-- `captain-definition` builds `Dockerfile.caprover`, which rebuilds the
-  dashboard bundle from this repository, copies it into
-  a digest-pinned `nousresearch/hermes-agent` image, exposes port `9119`, and runs
-  `gateway run`.
-- `.env.caprover.example` lists the CapRover environment variables to set in the
-  app UI.
-- This document captures the operational tradeoffs and hardening checklist.
+From the repository root, use a full checkout, Python 3.10+, Git, Bash,
+Docker, jq, OpenSSL and sha256sum. Pick a new output path outside the checkout.
+
+```sh
+bash deploy/verify.sh ../hermes-caprover.tar
+```
+
+The optional output is a CapRover build context. Without a filename the
+command verifies and discards the tar. The build downloads pinned images and
+locked npm dependencies as needed. The smoke test runs the image's default
+entrypoint with networking disabled, temporary `/opt/data`, generated test
+credentials and no published ports. It checks gateway health, model-list
+authorization, dashboard login and the served JavaScript before writing the
+verified tar. The command never deploys. Configure the app separately using
+`.env.caprover.example` as a reference.
+
+[The overlay lock](../../deploy/overlay.json) pins the public dashboard source
+commit and the SHA-256 of the entire normalized context. The package contains
+only the two root npm manifests, `web/`, `apps/shared/`, `captain-definition`
+and `Dockerfile.caprover`. Both source trees come from Git. Local untracked
+files, scripts, workflows and runtime state stay out. Keep the whole web tree
+because Tailwind scans files outside the import graph.
+
+The [Dockerfile](../../Dockerfile.caprover) pins both images by digest. It
+runs the dashboard API tests (including gated OAuth), compiles the dashboard
+and copies only `web_dist` over the published Hermes image. Runtime code,
+supervision, update helpers and the data volume come from that image. The
+source and runtime pins are independent. The reproducibility check covers
+the input tar, not Docker timestamps or image attestations.
+
+## Reviewing an upgrade
+
+1. Review the upstream commit and both image digests. For a dashboard change,
+   compare the tracked inputs with the candidate using
+   `git diff <commit> -- web apps/shared package.json package-lock.json`.
+   They must match. The gated OAuth fix is already in the pinned source.
+   Keep the pin local with `git fetch --no-tags --depth=1 origin <commit>`
+   if working in a shallow clone.
+2. Update the full `dashboard.upstream` commit and any changed Dockerfile
+   digests. Run `python3 deploy/package.py ../candidate.tar` to check the
+   context without Docker. A changed context prints the proposed digest and
+   exits without writing. Review the input diff before updating
+   `dashboard.context_sha256`. Missing commits, tracked drift, links,
+   unexpected file types and floating images also stop packaging.
+3. Run `bash deploy/verify.sh` again. The existing CapRover CI job runs
+   this check on deployment input changes. Keep the last working package
+   and its pins for rollback. Test data migrations separately with backups.
+
+The [v0.17 alerts patch](../../backports/readable-alerts-v017/RECEIPT.md)
+has its own public source commit, patch digest and output manifest digest.
+Run `bash backports/readable-alerts-v017/verify.sh public` with Git, Bash,
+jq, sha256sum and uv. A lock change runs both existing CI jobs. If the patch
+fails to apply, reverse, match all four output hashes or pass its offline
+tests, stop and review the port against the new base. Keep the original
+staged-input receipt separate. This patch is never applied to the CapRover
+runtime.
 
 ## CapRover app settings
 

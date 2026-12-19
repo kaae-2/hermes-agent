@@ -85,10 +85,11 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
-      - name: Validate deployment descriptor and build the dashboard
+      - name: Build the package and smoke-test the dashboard and gateway offline
         run: |
-          jq -e '.schemaVersion == 2 and .dockerfilePath == "./Dockerfile.caprover" and .containerHttpPort == 9119' captain-definition
-          docker build --target web_builder -f Dockerfile.caprover .
+          base=$(jq -er '.dashboard.upstream | select(test("^[0-9a-f]{40}$"))' deploy/overlay.json)
+          git fetch --no-tags --depth=1 origin "$base"
+          bash deploy/verify.sh
 
   backport:
     name: Readable alerts on v0.17
