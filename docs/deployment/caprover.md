@@ -58,6 +58,11 @@ Review the workspace inputs and build commands before attempting a port.
 The second example checks the current pin as a baseline. Substitute the
 resolved candidate SHA to test a compatible release.
 
+On a fork with Actions available, run CI manually with a reviewed
+`dashboard_candidate` to run only the dashboard probe. The job reports
+its own result and skips the aggregate gate. An empty input preserves the
+full manual run. Probes use a separate concurrency group.
+
 The verifier prefers local tags and commits. It fetches missing targets from
 `NousResearch/hermes-agent` into a temporary bare repository. It prints the
 resolved commit, archives only that commit's dashboard inputs and reports

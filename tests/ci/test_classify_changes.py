@@ -253,3 +253,16 @@ def test_review_gate_requires_exact_live_label(ci_jobs, labels, api_status, allo
         },
     )
     assert (result.returncode == 0) == allowed
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="Dispatch requires bash")
+def test_candidate_dispatch_only_runs_the_requested_probe(ci_jobs, tmp_path):
+    classifier = next(s for s in ci_jobs["detect"]["steps"] if s.get("id") == "classify")
+    output = tmp_path / "outputs"
+    env = dict(os.environ, GITHUB_OUTPUT=str(output), EVENT_NAME="workflow_dispatch", CANDIDATE="v1")
+    subprocess.run(["bash", "-e", "-c", classifier["run"]], env=env, check=True)
+    assert output.read_text().splitlines() == ["caprover=true"]
+    output.unlink()
+    subprocess.run(["bash", "-e", "-c", classifier["run"]], cwd=_PATH.parents[2], env=env | {"CANDIDATE": ""}, check=True)
+    emitted = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert all(emitted[lane] == str(value).lower() for lane, value in classify([]).items())
