@@ -22,9 +22,9 @@ concurrency:
 
 jobs:
   hadolint:
-    name: Lint Dockerfile (hadolint)
+    name: Dockerfiles and shell scripts
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -37,21 +37,15 @@ jobs:
           failure-threshold: warning
 
       - name: Lint CapRover recipe
+        if: "!cancelled()"
         uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
         with:
           dockerfile: Dockerfile.caprover
           config: .hadolint.yaml
           failure-threshold: warning
 
-  shellcheck:
-    name: Lint docker/ shell scripts (shellcheck)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
       - name: shellcheck
+        if: "!cancelled()"
         uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # v2.0.0
         env:
           # Severity = error: SC1091 (can't follow sourced script) is info-

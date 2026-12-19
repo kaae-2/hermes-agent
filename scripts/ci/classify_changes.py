@@ -40,8 +40,9 @@ import json
 import os
 import sys
 
-_FRONTEND = ("ui-tui/", "web/", "apps/")  # TS typecheck-matrix packages
+_FRONTEND = ("ui-tui/", "web/", "apps/", "tests-js/")  # TS typecheck-matrix packages
 _ROOT_NPM = {"package.json", "package-lock.json"}  # shifts every package's tree
+_JS_LINT = {".prettierrc", ".prettierignore", "eslint.config.shared.mjs"}
 _DOCKER_META = ("docker/", ".hadolint.yaml", "Dockerfile", ".dockerignore", "captain-definition")
 _CAPROVER = ("web/", "apps/shared/", "Dockerfile.caprover", ".dockerignore", "captain-definition")
 _BACKPORT = "backports/readable-alerts-v017/"
@@ -59,6 +60,7 @@ _PY_SKIP = ("docs/", "website/") + _FRONTEND
 # can't get push access — it runs on an ephemeral runner with zero write perms.
 _CI_REVIEW_FILES = {
     ".prettierrc",
+    ".npmrc",
 }
 _CI_REVIEW_PATHS = (".github/workflows/", ".github/actions/")
 
@@ -82,7 +84,7 @@ def _is_docs(p: str) -> bool:
 
 
 def _py_irrelevant(p: str) -> bool:
-    return _is_docs(p) or p in _ROOT_NPM or p.startswith(_PY_SKIP + _DOCKER_META + (_BACKPORT,))
+    return _is_docs(p) or p in _ROOT_NPM or p in _JS_LINT or p.startswith(_PY_SKIP + _DOCKER_META + (_BACKPORT,))
 
 
 def _is_scan(p: str) -> bool:
@@ -118,7 +120,7 @@ def classify(files: list[str]) -> dict[str, bool]:
         "caprover": any(f.startswith(_CAPROVER) or f in _ROOT_NPM for f in files),
         "backport": any(f.startswith(_BACKPORT) for f in files),
         "docker_meta": any(f.startswith(_DOCKER_META) for f in files),
-        "frontend": any(f.startswith(_FRONTEND) or f in _ROOT_NPM for f in files),
+        "frontend": any(f.startswith(_FRONTEND) or f in _ROOT_NPM or f in _JS_LINT or f == ".npmrc" for f in files),
         "site": any(f.startswith(_SITE) for f in files),
         "scan": any(_is_scan(f) for f in files),
         "deps": any(f == "pyproject.toml" for f in files),

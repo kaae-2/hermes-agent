@@ -22,9 +22,7 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write # needed by lint (PR comment) + supply-chain review_status
-  actions: read # needed by osv-scanner (SARIF upload)
-  security-events: write # needed by osv-scanner (SARIF upload)
+  pull-requests: read # only the trusted completion workflow posts comments
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -116,7 +114,7 @@ jobs:
     if: needs.detect.outputs.python == 'true'
     uses: ./.github/workflows/tests.yml
     with:
-      slice_count: 12
+      slice_count: 6
 
   # macOS + Windows lanes. The main `tests` lane above is Linux-only, and
   # the OS-marked tests it collects are skipped there by design (see the
@@ -133,8 +131,6 @@ jobs:
     needs: detect
     if: needs.detect.outputs.python == 'true'
     uses: ./.github/workflows/lint.yml
-    with:
-      event_name: ${{ needs.detect.outputs.event_name }}
 
   js-tests:
     name: JS & TS checks
@@ -156,16 +152,12 @@ jobs:
     uses: ./.github/workflows/docs-site-checks.yml
 
   history-check:
-    name: Deny unrelated histories
+    name: Check PR history
     needs: detect
     if: needs.detect.outputs.event_name == 'pull_request'
     uses: ./.github/workflows/history-check.yml
-
-  contributor-check:
-    name: Check contributors
-    needs: detect
-    if: needs.detect.outputs.event_name == 'pull_request' && needs.detect.outputs.python == 'true'
-    uses: ./.github/workflows/contributor-check.yml
+    with:
+      check_contributors: ${{ needs.detect.outputs.python == 'true' }}
 
   uv-lockfile:
     name: Check uv.lock
@@ -196,7 +188,6 @@ jobs:
     if: needs.detect.outputs.event_name == 'pull_request' && (needs.detect.outputs.scan == 'true' || needs.detect.outputs.deps == 'true')
     uses: ./.github/workflows/supply-chain-audit.yml
     with:
-      event_name: ${{ needs.detect.outputs.event_name }}
       scan: ${{ needs.detect.outputs.scan == 'true' }}
       deps: ${{ needs.detect.outputs.deps == 'true' }}
 
@@ -213,6 +204,10 @@ jobs:
 
   osv-scanner:
     name: OSV scan
+    permissions:
+      contents: read
+      actions: read
+      security-events: write # SARIF upload
     needs: detect
     if: needs.detect.outputs.uv_lock == 'true' || needs.detect.outputs.npm_lock == 'true'
     uses: ./.github/workflows/osv-scanner.yml
@@ -231,7 +226,6 @@ jobs:
       - installer-tests
       - docs-site
       - history-check
-      - contributor-check
       - uv-lockfile
       - lockfile-diff
       - docker-lint
@@ -252,6 +246,9 @@ jobs:
 
   ci-timings:
     name: CI timing report
+    permissions:
+      actions: read
+      contents: read
     needs: [all-checks-pass]
     if: always() && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

@@ -57,22 +57,11 @@ from typing import Dict, List, Tuple
 # Default test discovery roots.
 _DEFAULT_ROOTS = ["tests"]
 
-# Directories to skip during discovery — these suites require real
-# external services (a model gateway, a docker daemon with a prebuilt
-# image, etc.) and are run in their own dedicated CI jobs:
-#
-#   tests/e2e/         — .github/workflows/tests.yml :: e2e job
+# Suites outside the per-file runner:
+#   tests/e2e/         — .github/workflows/tests.yml :: separate e2e step on slice 1
 #   tests/integration/ — historical; legacy --ignore flags
-#   tests/docker/      — .github/workflows/docker.yml ::
-#                        build-amd64 job (runs against the freshly-loaded
-#                        nousresearch/hermes-agent:test image, via
-#                        ``HERMES_TEST_IMAGE`` so the fixture skips
-#                        rebuild). The full pytest-shard runner can't
-#                        host these because the session-scoped
-#                        ``built_image`` fixture would do a 3-7min
-#                        ``docker build``,
-#                        so the build is guaranteed to die in fixture
-#                        setup. The dedicated job sidesteps both costs.
+#   tests/docker/      — needs a prebuilt HERMES_TEST_IMAGE or a local
+#                        Docker build. Keep it out of per-file test slices.
 _SKIP_PARTS = {"integration", "e2e", "docker"}
 
 # Per-file wall-clock cap. Override

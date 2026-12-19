@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Audit (and auto-fix) contributor email mappings for a PR branch.
 
-Mirrors the CI gate in .github/workflows/contributor-check.yml so salvage
-branches never bounce off the check-attribution job. Run it from the branch
-you are about to push:
+The PR history workflow runs this same check without --fix. Run it from
+the branch you are about to push:
 
     python3 scripts/audit_pr_attribution.py            # report only
     python3 scripts/audit_pr_attribution.py --fix      # create mapping files
 
-Logic (kept in sync with contributor-check.yml):
+Logic:
   - scans ``git log $(git merge-base origin/main HEAD)..HEAD --format=%ae``
   - skips teknium/bot emails and ``<id>+<login>@users.noreply.github.com``
     (CI auto-resolves those)
@@ -57,7 +56,7 @@ def run(*args: str, check: bool = True) -> str:
 
 def new_emails() -> list[str]:
     base = run("git", "merge-base", "origin/main", "HEAD")
-    log = run("git", "log", f"{base}..HEAD", "--format=%ae", "--no-merges", check=False)
+    log = run("git", "log", f"{base}..HEAD", "--format=%ae", "--no-merges")
     return sorted({e for e in log.splitlines() if e.strip()})
 
 

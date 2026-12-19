@@ -1,91 +1,20 @@
-# .github/workflows/js-tests.yml
 name: JS Tests
 
 on:
   workflow_call:
 
+permissions:
+  contents: read
+
 jobs:
-  workspaces:
-    name: List npm workspaces
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    outputs:
-      checks: ${{ steps.set-matrix.outputs.checks }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 26
-          cache: npm
-
-      - name: grab npm 12
-        run: |
-          # No-op once the bundled npm is already 12.x — saves ~5-15s/job and
-          # keeps the installed major aligned with the npm12 cache-key tag.
-          npm --version | grep -q '^12\.' || npm i -g npm@12
-
-      # ``setup-node``'s ``cache: npm`` only caches the ~/.npm tarball cache;
-      # every job still re-extracts the full workspace node_modules and reruns
-      # postinstalls (including the Electron binary fetch). Cache the installed
-      # tree itself, keyed on the lockfile, and skip ``npm ci`` on an exact
-      # hit. No restore-keys: a partial hit would leave a stale tree, so
-      # anything but an exact lockfile match reinstalls from scratch.
-      # The discovery job installs with --ignore-scripts, so its tree differs
-      # from the check jobs' — hence the distinct ``-noscripts`` key.
-      - name: Restore node_modules
-        id: node-modules-cache
-        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
-        with:
-          path: |
-            node_modules
-            apps/*/node_modules
-            ui-tui/node_modules
-            ui-tui/packages/*/node_modules
-            tests-js/node_modules
-            web/node_modules
-          key: node-modules-noscripts-${{ runner.os }}-node26-npm12-${{ hashFiles('package-lock.json') }}
-
-      - uses: ./.github/actions/retry
-        if: steps.node-modules-cache.outputs.cache-hit != 'true'
-        with:
-          command: npm ci --ignore-scripts
-      - id: set-matrix
-        run: |
-          node -e '
-          const { execSync } = require("child_process");
-          const pkgs = JSON.parse(execSync("npm query .workspace", { encoding: "utf-8" }));
-          if (pkgs.length === 0) {
-            console.error("::error::Workspace discovery produced an empty package list — refusing to emit a zero-length matrix (would skip all JS/TS checks silently).");
-            process.exit(1);
-          }
-          const checks = [];
-          for (const pkg of pkgs) {
-            const scripts = pkg.scripts || {};
-            const subs = Object.keys(scripts).filter(s => /^check:.+$/.test(s));
-            if (subs.length > 0) {
-              for (const script of subs) {
-                checks.push({ package: pkg.location, script });
-              }
-            } else if (scripts.check) {
-              checks.push({ package: pkg.location, script: "check" });
-            }
-          }
-          if (checks.length === 0) {
-            console.error("::error::No check scripts found in any workspace package.");
-            process.exit(1);
-          }
-          process.stdout.write("checks=" + JSON.stringify(checks) + "\n");
-          ' >> "$GITHUB_OUTPUT"
-
   check:
-    name: ${{ matrix.package }} / ${{ matrix.script }}
-    needs: workspaces
+    name: Workspace checks (group ${{ matrix.group }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.workspaces.outputs.checks) }}
-      fail-fast: false # report all failures, not just the first one
+        group: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -99,12 +28,7 @@ jobs:
           # keeps the installed major aligned with the npm12 cache-key tag.
           npm --version | grep -q '^12\.' || npm i -g npm@12
 
-      # Same rationale as the discovery job's cache above, but this ``npm ci``
-      # runs WITH install scripts, so the tree includes postinstall artifacts
-      # (electron's postinstall unpacks its binary into node_modules/electron/
-      # dist, which lives inside the cached tree — the ~/.cache/electron
-      # download cache is deliberately NOT cached: with npm ci skipped on hit
-      # it would never be read, only inflate the archive).
+      # Cache only the complete tree, including Electron postinstall artifacts.
       - name: Restore node_modules
         id: node-modules-cache
         uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
@@ -116,10 +40,38 @@ jobs:
             ui-tui/packages/*/node_modules
             tests-js/node_modules
             web/node_modules
-          key: node-modules-scripts-${{ runner.os }}-node26-npm12-${{ hashFiles('package-lock.json') }}
+          key: node-modules-scripts-${{ runner.os }}-node26-npm12-${{ hashFiles('.npmrc', 'package-lock.json', 'package.json', 'apps/*/package.json', 'ui-tui/package.json', 'ui-tui/packages/*/package.json', 'tests-js/package.json', 'web/package.json') }}
 
       - uses: ./.github/actions/retry
         if: steps.node-modules-cache.outputs.cache-hit != 'true'
         with:
           command: npm ci
-      - run: npm run --prefix ${{ matrix.package }} ${{ matrix.script }}
+      - name: Run workspace checks
+        env:
+          GROUP_INDEX: ${{ strategy.job-index }}
+          GROUP_COUNT: ${{ strategy.job-total }}
+        run: |
+          node <<'NODE'
+          const {execFileSync, spawnSync} = require("node:child_process");
+          // Discover all workspaces, including links missing from a partial install.
+          const packages = JSON.parse(execFileSync("npm", ["query", ".workspace", "--package-lock-only"]));
+          const checks = [];
+          for (const {location, scripts = {}} of packages) {
+            const split = Object.keys(scripts).filter(key => /^check:.+/.test(key));
+            if (!split.length && scripts.check) split.push("check");
+            for (const script of split) checks.push([location, script]);
+          }
+          checks.sort();
+          if (!checks.length) throw Error("No workspace checks found");
+          // Deterministic round-robin keeps adjacent desktop UI shards on separate runners.
+          for (const [i, [workspace, script]] of checks.entries()) {
+            if (i % Number(process.env.GROUP_COUNT) !== Number(process.env.GROUP_INDEX)) continue;
+            console.log("::group::%s / %s", workspace, script);
+            const result = spawnSync("npm", ["run", "--prefix", workspace, script], {stdio: "inherit"});
+            console.log("::endgroup::");
+            if (result.status !== 0) {
+              console.error("::error::Failed %s / %s", workspace, script);
+              process.exitCode = 1;
+            }
+          }
+          NODE

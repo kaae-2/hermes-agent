@@ -73,6 +73,8 @@ CASES = {
     "dep manifest → python": (["pyproject.toml"], _lanes(python=True, scan=True, deps=True, uv_lock=True)),
     "uv.lock → python": (["uv.lock"], _lanes(python=True, uv_lock=True)),
     "ts package → frontend": (["apps/desktop/src/app.tsx"], _lanes(frontend=True)),
+    "JS test workspace": (["tests-js/example.test.ts"], _lanes(frontend=True)),
+    "npm install policy": ([".npmrc"], _lanes(python=True, frontend=True, ci_review=True)),
     "ui-tui → frontend": (["ui-tui/src/entry.ts"], _lanes(frontend=True)),
     # Lockfile bump shifts every TS package's tree, but not the Python suite.
     "root lockfile → frontend, not python": (["package-lock.json"], _lanes(frontend=True, caprover=True, npm_lock=True)),
@@ -131,7 +133,7 @@ CASES = {
     ),
     "shared eslint config → ci_review": (
         ["eslint.config.shared.mjs"],
-        _lanes(python=True, ci_review=True),
+        _lanes(frontend=True, ci_review=True),
     ),
     "ui-tui eslint config → ci_review": (
         ["ui-tui/eslint.config.mjs"],
@@ -151,7 +153,7 @@ CASES = {
     ),
     "prettier config → ci_review": (
         [".prettierrc"],
-        _lanes(python=True, ci_review=True),
+        _lanes(frontend=True, ci_review=True),
     ),
     "workflow yml → ci_review (also fail-open all)": (
         [".github/workflows/typecheck.yml"],
