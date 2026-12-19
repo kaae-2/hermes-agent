@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Build the upload itself, then probe the inherited entrypoint without host mounts or ports.
 set -euo pipefail
-if (( $# > 1 )); then echo "usage: bash deploy/verify.sh [new-output.tar]" >&2; exit 2; fi
+context_only=
+candidate=()
+if [[ ${1:-} == --candidate && ( $# == 2 || ( $# == 3 && $3 == --context-only ) ) ]]; then
+    candidate=(--candidate="$2")
+    context_only=${3:-}
+    shift "$#"
+elif (( $# > 1 )) || [[ ${1:-} == --* ]]; then
+    echo "usage: bash deploy/verify.sh [new-output.tar | --candidate TAG_OR_SHA [--context-only]]" >&2
+    exit 2
+fi
 cd "$(git rev-parse --show-toplevel)"
 if (( $# )) && [[ -e "$1" || -L "$1" ]]; then
     echo "Choose a new output file" >&2
@@ -16,7 +25,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-python3 deploy/package.py "$lab/context.tar"
+python3 deploy/package.py "${candidate[@]}" "$lab/context.tar"
+if [[ $context_only == --context-only ]]; then
+    echo "Context only. Docker build and smoke checks skipped."
+    exit 0
+fi
 docker build --iidfile "$lab/image" -f Dockerfile.caprover - < "$lab/context.tar"
 image=$(cat "$lab/image")
 docker image inspect "$image" | jq -e '.[0].Config |

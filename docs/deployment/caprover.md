@@ -41,6 +41,32 @@ supervision, update helpers and the data volume come from that image. The
 source and runtime pins are independent. The reproducibility check covers
 the input tar, not Docker timestamps or image attestations.
 
+## Testing an upstream dashboard candidate
+
+Run this on demand before changing any pins. Use a release tag or a full
+commit SHA. Start with the context check, then run the full check on a
+reviewed commit. The Docker build executes the candidate's npm scripts.
+
+```sh
+bash deploy/verify.sh --candidate v0.23.6 --context-only
+bash deploy/verify.sh --candidate "$(jq -r .dashboard.upstream deploy/overlay.json)"
+```
+
+The first example deliberately fails. That release has `pnpm-lock.yaml`
+and lacks the `package-lock.json` required by the current `npm ci` recipe.
+Review the workspace inputs and build commands before attempting a port.
+The second example checks the current pin as a baseline. Substitute the
+resolved candidate SHA to test a compatible release.
+
+The verifier prefers local tags and commits. It fetches missing targets from
+`NousResearch/hermes-agent` into a temporary bare repository. It prints the
+resolved commit, archives only that commit's dashboard inputs and reports
+the proposed context digest. Local dashboard edits stay out. The local
+Dockerfile, image digests and CapRover descriptor still apply. The full
+check runs the usual build and isolated smoke test against the pinned
+runtime. Candidate mode discards the tar, leaves the checkout and pins
+alone and never deploys.
+
 ## Reviewing an upgrade
 
 1. Review the upstream commit and both image digests. For a dashboard change,
@@ -67,6 +93,17 @@ fails to apply, reverse, match all four output hashes or pass its offline
 tests, stop and review the port against the new base. Keep the original
 staged-input receipt separate. This patch is never applied to the CapRover
 runtime.
+
+## When to remove the overlays
+
+- **Dashboard.** Replacing `web_dist` lets the published runtime serve the
+  gated OAuth fix. Retire the custom build once the stock image ships the
+  fix, its dashboard passes the gated OAuth API tests and the image passes
+  the same gateway, login and served-asset smoke checks on CapRover's port.
+- **Readable alerts.** The v0.17 backport keeps command output and delegation
+  details out of routine completion notices. Retire it when no supported
+  installation needs the patch. Verify the replacement with the offline
+  alert cases for compact notices, routing, log retrieval and parent results.
 
 ## CapRover app settings
 
