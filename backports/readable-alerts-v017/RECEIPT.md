@@ -62,3 +62,12 @@ model provider was used.
 No production path was read or edited. No production contact, restart, push,
 PR, merge, or deployment was performed. The staged input directory remains
 unmodified and outside the commit.
+
+## Public compatibility check
+
+Run `bash backports/readable-alerts-v017/verify.sh public` with Git and uv.
+CI applies the patch to an unmodified checkout of the public v0.17 support
+commit above, verifies `PUBLIC-OUTPUT-SHA256` and runs the offline alert
+tests. The original deployed inputs differed in `cli.py` and `gateway/run.py`.
+Keep the staged-input checks and their separate `OUTPUT-SHA256` for exact
+deployment verification.

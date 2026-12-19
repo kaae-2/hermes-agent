@@ -13,7 +13,7 @@ tools, credentials, skills, plugins, or messaging platforms configured there.
 
 - `captain-definition` builds `Dockerfile.caprover`, which rebuilds the
   dashboard bundle from this repository, copies it into
-  `nousresearch/hermes-agent:latest`, exposes port `9119`, and runs
+  a digest-pinned `nousresearch/hermes-agent` image, exposes port `9119`, and runs
   `gateway run`.
 - `.env.caprover.example` lists the CapRover environment variables to set in the
   app UI.

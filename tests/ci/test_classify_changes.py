@@ -23,7 +23,8 @@ ci_review_files = _mod.ci_review_files
 
 DEFAULT = {
     "python": True,
-    "python_prod": True,
+    "caprover": True,
+    "backport": True,
     "frontend": True,
     "docker_meta": True,
     "site": True,
@@ -37,12 +38,11 @@ DEFAULT = {
 }
 
 
-def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_lock=False, npm_lock=False, installer=False, mcp_catalog=False, docker_meta=False, ci_review=False, python_prod=None) -> dict[str, bool]:
-    # python_prod tracks python except for tests-only diffs; default it to
-    # python so the majority of cases don't need to spell it out.
+def _lanes(python=False, caprover=False, backport=False, frontend=False, site=False, scan=False, deps=False, uv_lock=False, npm_lock=False, installer=False, mcp_catalog=False, docker_meta=False, ci_review=False) -> dict[str, bool]:
     return {
         "python": python,
-        "python_prod": python if python_prod is None else python_prod,
+        "caprover": caprover,
+        "backport": backport,
         "frontend": frontend,
         "docker_meta": docker_meta,
         "site": site,
@@ -57,6 +57,17 @@ def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, uv_
 
 
 CASES = {
+    "CapRover descriptor": (["captain-definition"], _lanes(docker_meta=True, caprover=True)),
+    "CapRover build": (["Dockerfile.caprover"], _lanes(docker_meta=True, caprover=True)),
+    "CapRover web": (["web/src/x.ts"], _lanes(frontend=True, caprover=True)),
+    "patched old package": (
+        ["backports/readable-alerts-v017/test_readable_alerts.py"],
+        _lanes(backport=True, scan=True),
+    ),
+    "backport plus current gateway": (
+        ["backports/readable-alerts-v017/compatibility.patch", "gateway/run.py"],
+        _lanes(backport=True, python=True, scan=True),
+    ),
     "docs-only → nothing heavy": (["README.md", "docs/guide.md"], _lanes()),
     "python source → python": (["run_agent.py"], _lanes(python=True, scan=True)),
     "dep manifest → python": (["pyproject.toml"], _lanes(python=True, scan=True, deps=True, uv_lock=True)),
@@ -64,7 +75,7 @@ CASES = {
     "ts package → frontend": (["apps/desktop/src/app.tsx"], _lanes(frontend=True)),
     "ui-tui → frontend": (["ui-tui/src/entry.ts"], _lanes(frontend=True)),
     # Lockfile bump shifts every TS package's tree, but not the Python suite.
-    "root lockfile → frontend, not python": (["package-lock.json"], _lanes(frontend=True, npm_lock=True)),
+    "root lockfile → frontend, not python": (["package-lock.json"], _lanes(frontend=True, caprover=True, npm_lock=True)),
     "nested lockfile → npm_lock": (["website/package-lock.json"], _lanes(site=True, npm_lock=True)),
     "website → site": (["website/docs/intro.md"], _lanes(site=True)),
     # uv lock --check re-resolves against PyPI, so it must stay off for any
@@ -88,11 +99,9 @@ CASES = {
     "unknown toplevel → python": (["Makefile"], _lanes(python=True)),
     "mixed docs+python → python": (["README.md", "agent/x.py"], _lanes(python=True, scan=True)),
     "mixed docs+frontend → frontend": (["README.md", "apps/x.tsx"], _lanes(frontend=True)),
-    # tests-only diffs: pytest lanes stay ON, product jobs (Desktop E2E,
-    # Docker) gate on python_prod and skip.
-    "tests-only → python without python_prod": (
+    "tests-only → python": (
         ["tests/agent/test_foo.py", "tests/conftest.py"],
-        _lanes(python=True, python_prod=False, scan=True),
+        _lanes(python=True, scan=True),
     ),
     "tests + prod source → both lanes": (
         ["tests/agent/test_foo.py", "agent/x.py"],
@@ -100,7 +109,7 @@ CASES = {
     ),
     # Runner infrastructure is NOT tests-only — a bad runner edit can mask
     # real failures, so it keeps the conservative full lane set.
-    "test runner script → python_prod stays on": (
+    "test runner script → python": (
         ["scripts/run_tests_parallel.py"],
         _lanes(python=True, scan=True),
     ),
@@ -130,11 +139,11 @@ CASES = {
     ),
     "web eslint config → ci_review": (
         ["web/eslint.config.js"],
-        _lanes(frontend=True, ci_review=True),
+        _lanes(frontend=True, ci_review=True, caprover=True),
     ),
     "shared package eslint config → ci_review": (
         ["apps/shared/eslint.config.mjs"],
-        _lanes(frontend=True, ci_review=True),
+        _lanes(frontend=True, ci_review=True, caprover=True),
     ),
     "bootstrap-installer eslint config → ci_review": (
         ["apps/bootstrap-installer/eslint.config.mjs"],
@@ -180,3 +189,28 @@ def test_ci_review_files_returns_only_sensitive_paths_sorted_and_unique():
         ".github/workflows/ci.yml",
         "apps/desktop/eslint.config.mjs",
     ]
+
+
+def test_required_gate_checks_every_lane_and_rejects_cancelled_jobs(tmp_path):
+    import json
+    import os
+    import shutil
+    import subprocess
+
+    import yaml
+
+    if not shutil.which("bash") or not shutil.which("jq"):
+        pytest.skip("CI gate requires bash and jq")
+
+    workflows = _PATH.parents[2] / ".github" / "workflows"
+    jobs = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    gate = jobs["all-checks-pass"]
+    assert set(gate["needs"]) == jobs.keys() - {"all-checks-pass", "ci-timings"}
+
+    for result in ("success", "skipped", "failure", "cancelled", "unknown"):
+        needs = {"detect": {"result": "success"}, "tests": {"result": result}}
+        proc = subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", gate["steps"][0]["run"]],
+            env={**os.environ, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "NEEDS": json.dumps(needs)},
+        )
+        assert (proc.returncode == 0) == (result in ("success", "skipped"))

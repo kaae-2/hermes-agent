@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run only from the registered worktree with its staged input and local venv.
+# public uses the pinned upstream tree. All other modes require exact staged inputs.
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
@@ -7,23 +7,31 @@ artifact="$root/backports/readable-alerts-v017"
 input="$root/.rk1-alert-backport-input"
 phase=${1:-green}
 case "$phase" in
-    red|green|legacy) ;;
-    *) printf 'usage: bash %s [red|green|legacy]\n' "$0" >&2; exit 2 ;;
+    red|green|legacy|public) ;;
+    *) printf 'usage: bash %s [red|green|legacy|public]\n' "$0" >&2; exit 2 ;;
 esac
-test -x "$root/.venv/bin/python"
 target=(cli.py gateway/run.py tools/process_registry.py tui_gateway/server.py)
 lab=$(mktemp -d "$root/.rk1-alert-verify.XXXXXXXX")
 trap 'rm -rf -- "$lab"' EXIT
 mkdir "$lab/old" "$lab/home" "$lab/profile" "$lab/tmp"
 old="$lab/old"
-(cd "$input" && sha256sum --strict -c SOURCE-SHA256)
-git -C "$root" archive 41c85fb9469bbde7c5446cc5386b2e2438936fb5 | tar -xf - -C "$old"
-(cd "$input" && cp --parents -- "${target[@]}" "$old")
-cp -a "$input/tests/." "$old/tests/"
+base=41c85fb9469bbde7c5446cc5386b2e2438936fb5
+if [[ "$phase" == public ]] && ! git -C "$root" cat-file -e "$base^{commit}" 2>/dev/null; then
+    git -C "$root" fetch --no-tags --depth=1 origin "$base"
+fi
+git -C "$root" archive "$base" | tar -xf - -C "$old"
+if [[ "$phase" == public ]]; then
+    (cd "$old" && uv sync --frozen --extra dev --no-install-project --python 3.12)
+else
+    test -x "$root/.venv/bin/python"
+    (cd "$input" && sha256sum --strict -c SOURCE-SHA256)
+    (cd "$input" && cp --parents -- "${target[@]}" "$old")
+    cp -a "$input/tests/." "$old/tests/"
+    ln -s "$root/.venv" "$old/.venv"
+    (cd "$old" && sha256sum --strict -c "$input/SOURCE-SHA256")
+fi
 cp "$artifact/test_readable_alerts.py" "$old/tests/test_rk1_readable_alerts.py"
 cp "$artifact/rk1_alert_guard.py" "$old/"
-ln -s "$root/.venv" "$old/.venv"
-(cd "$old" && sha256sum --strict -c "$input/SOURCE-SHA256")
 
 if [[ "$phase" != red ]]; then
     # A nested directory without its own Git root can silently skip these paths.
@@ -32,7 +40,11 @@ if [[ "$phase" != red ]]; then
     diff -u <(printf '%s\n' "${target[@]}") <(git -C "$old" apply --numstat "$patch" | cut -f3)
     git -C "$old" apply --check --whitespace=error-all "$patch"
     git -C "$old" apply --whitespace=error-all "$patch"
-    (cd "$old" && sha256sum --strict -c "$artifact/OUTPUT-SHA256")
+    if [[ "$phase" == public ]]; then
+        (cd "$old" && sha256sum --strict -c "$artifact/PUBLIC-OUTPUT-SHA256")
+    else
+        (cd "$old" && sha256sum --strict -c "$artifact/OUTPUT-SHA256")
+    fi
 fi
 
 run() {

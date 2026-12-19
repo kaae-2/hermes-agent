@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Classify a PR's changed files into CI work lanes.
+"""Classify a push or PR's changed files into CI work lanes.
 
 Reads newline-separated changed paths on stdin and writes ``key=value``
 booleans (one per lane) to ``$GITHUB_OUTPUT`` and stdout. The
@@ -9,10 +9,6 @@ booleans (one per lane) to ``$GITHUB_OUTPUT`` and stdout. The
 Lanes:
 
 * ``python``      — pytest / ruff / ty / footguns.
-* ``python_prod`` — Python changes OUTSIDE tests/ — gates jobs that ship or
-  run the product (Desktop E2E backend, Docker image) but never import the
-  test suite. A tests-only PR keeps ``python`` (pytest must run) while
-  skipping those product jobs.
 * ``docker_meta`` — Dockerfiles etc.
 * ``frontend``    — TS typecheck matrix + desktop build.
 * ``site``        — Docusaurus + generated skill docs.
@@ -25,8 +21,8 @@ Lanes:
 * ``installer``   — PowerShell installer tests (Windows runner).
 * ``mcp_catalog`` — bundled MCP catalog / installer review.
 
-Docker is not a lane — it builds on push-to-main and release only,
-never per-PR.
+* ``caprover``    — build the dashboard using the deployed recipe.
+* ``backport``    — exercise the readable-alerts patch in a v0.17 checkout.
 
 Contract — *fail open, never closed*. We may run a lane we didn't need, but
 must never skip one a change could break:
@@ -46,7 +42,9 @@ import sys
 
 _FRONTEND = ("ui-tui/", "web/", "apps/")  # TS typecheck-matrix packages
 _ROOT_NPM = {"package.json", "package-lock.json"}  # shifts every package's tree
-_DOCKER_META = ("docker/", ".hadolint.yml", "Dockerfile") # docker setup
+_DOCKER_META = ("docker/", ".hadolint.yaml", "Dockerfile", ".dockerignore", "captain-definition")
+_CAPROVER = ("web/", "apps/shared/", "Dockerfile.caprover", ".dockerignore", "captain-definition")
+_BACKPORT = "backports/readable-alerts-v017/"
 _SITE = ("website/", "skills/", "optional-skills/")  # docs site + skill pages
 # Prose/frontend trees that can't touch Python. skills/ is excluded on purpose.
 _PY_SKIP = ("docs/", "website/") + _FRONTEND
@@ -84,19 +82,7 @@ def _is_docs(p: str) -> bool:
 
 
 def _py_irrelevant(p: str) -> bool:
-    return _is_docs(p) or p in _ROOT_NPM or p.startswith(_PY_SKIP) or p.startswith(_DOCKER_META)
-
-
-def _py_test_only(p: str) -> bool:
-    """Is ``p`` inside the test suite (never shipped / imported by the product)?
-
-    Product jobs (Desktop E2E's ``hermes serve`` backend, the Docker image)
-    run installed code — nothing under ``tests/`` is packaged or importable
-    there. scripts/run_tests.sh and run_tests_parallel.py are deliberately
-    NOT test-only: they are runner infrastructure, and a bad edit there can
-    mask real failures, so they stay conservative (python_prod=true).
-    """
-    return p.startswith("tests/")
+    return _is_docs(p) or p in _ROOT_NPM or p.startswith(_PY_SKIP + _DOCKER_META + (_BACKPORT,))
 
 
 def _is_scan(p: str) -> bool:
@@ -129,8 +115,9 @@ def classify(files: list[str]) -> dict[str, bool]:
     files = [f.strip() for f in files if f.strip()]
     ret = {
         "python": any(not _py_irrelevant(f) for f in files),
-        "python_prod": any(not _py_irrelevant(f) and not _py_test_only(f) for f in files),
-        "docker_meta":  any(f.startswith(_DOCKER_META) for f in files),
+        "caprover": any(f.startswith(_CAPROVER) or f in _ROOT_NPM for f in files),
+        "backport": any(f.startswith(_BACKPORT) for f in files),
+        "docker_meta": any(f.startswith(_DOCKER_META) for f in files),
         "frontend": any(f.startswith(_FRONTEND) or f in _ROOT_NPM for f in files),
         "site": any(f.startswith(_SITE) for f in files),
         "scan": any(_is_scan(f) for f in files),
@@ -142,19 +129,9 @@ def classify(files: list[str]) -> dict[str, bool]:
         "ci_review": any(_is_ci_review(f) for f in files),
     }
     if not files or any(f.startswith(".github/") for f in files):
-        ret["python"] = True
-        ret["python_prod"] = True
-        ret["docker_meta"] = True
-        ret["frontend"] = True
-        ret["site"] = True
-        ret["scan"] = True
-        ret["deps"] = True
-        ret["uv_lock"] = True
-        ret["npm_lock"] = True
-        ret["installer"] = True
-        ret["ci_review"] = True
-
-        # explicitly skip mcp catalog here. it's not needed unless those files are modified.
+        for lane in ret:
+            if lane != "mcp_catalog":
+                ret[lane] = True
     return ret
 
 

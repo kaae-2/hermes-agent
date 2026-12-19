@@ -1,9 +1,5 @@
 name: Detect affected areas
-description: >-
-  Classify a PR's changed files into CI work lanes (python, frontend, site,
-  scan, deps, mcp_catalog) so the orchestrator can conditionally call only
-  the sub-workflows a PR can affect. Outputs are always "true" on push/dispatch
-  events and fail open (everything "true") when the diff cannot be computed.
+description: Classify pinned PR and push comparisons, running all checks on uncertain diffs.
 
 inputs:
   github-token:
@@ -12,12 +8,15 @@ inputs:
     default: ${{ github.token }}
 
 outputs:
+  caprover:
+    description: Build the CapRover dashboard with the deployment recipe.
+    value: ${{ steps.classify.outputs.caprover }}
+  backport:
+    description: Verify the v0.17 compatibility patch against its pinned public base.
+    value: ${{ steps.classify.outputs.backport }}
   python:
     description: Run Python tests / ruff / ty / windows-footguns.
     value: ${{ steps.classify.outputs.python }}
-  python_prod:
-    description: Python changes outside tests/ — gates product jobs (Desktop E2E, Docker).
-    value: ${{ steps.classify.outputs.python_prod }}
   frontend:
     description: Run the TypeScript testing matrix + desktop build.
     value: ${{ steps.classify.outputs.frontend }}
@@ -67,48 +66,25 @@ runs:
         GH_TOKEN: ${{ inputs.github-token || github.token }}
         REPO: ${{ github.repository }}
         EVENT_NAME: ${{ github.event_name }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
+        FORCED: ${{ github.event.forced }}
       run: |
         set -euo pipefail
-
-        # Only pull_request events are gated. Other events (push, release,
-        # dispatch) leave CHANGED empty, so the classifier fails open and every
-        # lane runs. Post-merge / on-demand validation is never weakened.
-        if [ "$EVENT_NAME" = "pull_request" ]; then
-          # Use the compare endpoint with the pinned base/head SHAs from the
-          # event payload instead of the "current PR files" endpoint. The SHAs
-          # are frozen at trigger time, so the file list is deterministic even
-          # if the PR receives a new push between trigger and detect.
-          #
-          # Retried: a rate-limit blip or eventual-consistency 404 on a
-          # freshly-pushed HEAD would otherwise silently fall open (all lanes
-          # run — safe, but wasteful and it masks the API failure).
-          #
-          # `.files[]?` (null-safe): with --paginate, a PR more than 100
-          # commits ahead of its merge-base paginates the compare, and pages
-          # after the first carry `files: null` — bare `.files[]` makes jq
-          # die with "cannot iterate over: null", which fails every retry
-          # and forces the fail-open path (seen on stacked PRs). The full
-          # file list (up to the API's 300-file cap) is on page one.
-          CHANGED=""
-          for i in 1 2 3; do
-            if CHANGED="$(gh api \
-              --paginate \
-              "repos/${REPO}/compare/${BASE_SHA}...${HEAD_SHA}" \
-              --jq '.files[]?.filename')"; then
+        changed=""
+        if [[ "$EVENT_NAME" == pull_request || ( "$EVENT_NAME" == push && "$FORCED" != true && "$BASE_SHA" != 0000000000000000000000000000000000000000 ) ]]; then
+          # The compare API returns files only on page one, capped at 300.
+          # Include both sides of renames. Never trust a partial or malformed diff.
+          for attempt in 1 2 3; do
+            if changed=$(gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA" |
+                jq -r '.files | if type == "array" and length < 300 then
+                  .[] | .filename, (.previous_filename // empty)
+                else empty end'); then
               break
             fi
-            if [ "$i" = 3 ]; then
-              echo "::warning::compare API failed after 3 attempts — failing open (all lanes run)"
-              CHANGED=""
-              break
-            fi
-            echo "::warning::compare API failed (attempt $i); retrying in 10s"
-            sleep 10
+            changed=""
+            if [[ "$attempt" != 3 ]]; then sleep 5; fi
           done
         fi
-
-        echo "Changed files:"
-        printf '%s\n' "${CHANGED:-(none)}"
-        printf '%s\n' "${CHANGED:-}" | python3 scripts/ci/classify_changes.py
+        if [[ -z "$changed" ]]; then echo "No reliable diff, running full validation"; fi
+        printf '%s\n' "$changed" | python3 scripts/ci/classify_changes.py
