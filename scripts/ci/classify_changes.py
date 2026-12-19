@@ -2,9 +2,8 @@
 """Classify a push or PR's changed files into CI work lanes.
 
 Reads newline-separated changed paths on stdin and writes ``key=value``
-booleans (one per lane) to ``$GITHUB_OUTPUT`` and stdout. The
-``detect-changes`` composite action consumes them so steps gate on
-``if: steps.changes.outputs.<lane> == 'true'``.
+booleans (one per lane) to ``$GITHUB_OUTPUT`` and stdout. The detect job in ci.yml
+exposes them to the downstream checks.
 
 Lanes:
 
@@ -17,10 +16,10 @@ Lanes:
 * ``uv_lock``     — ``uv lock --check``. Re-resolves the whole graph against
   PyPI, so a diff that touches neither ``pyproject.toml`` nor ``uv.lock``
   must not run it.
-* ``npm_lock``    — semantic package-lock.json diff PR comment.
+* ``npm_lock``    — npm dependency summary and OSV lockfile scan.
 * ``installer``   — PowerShell installer tests (Windows runner).
 * ``mcp_catalog`` — bundled MCP catalog / installer review.
-
+* ``ci_review``   — maintainer approval for sensitive configuration.
 * ``caprover``    — build the dashboard using the deployed recipe.
 * ``backport``    — exercise the readable-alerts patch in a v0.17 checkout.
 
@@ -51,14 +50,7 @@ _SITE = ("website/", "skills/", "optional-skills/")  # docs site + skill pages
 # Prose/frontend trees that can't touch Python. skills/ is excluded on purpose.
 _PY_SKIP = ("docs/", "website/") + _FRONTEND
 
-# CI-sensitive files: eslint config, workflow files, composite actions.
-# Changes here can influence what code the autofix job executes and pushes to
-# main, so they require explicit maintainer review (ci-reviewed label).
-#
-# package.json is deliberately NOT listed here: npm scripts only execute on the
-# unprivileged generate-patch runner (contents: read), never on the privileged
-# apply-patch job. The two-job split means a malicious package.json script
-# can't get push access — it runs on an ephemeral runner with zero write perms.
+# Changes to executable CI and lint configuration require maintainer review.
 _CI_REVIEW_FILES = {
     ".prettierrc",
     ".npmrc",
@@ -76,7 +68,12 @@ _MCP_CATALOG_FILES = {"hermes_cli/mcp_catalog.py"}
 # Windows installer + its PowerShell tests. These only run on a Windows runner,
 # so they get their own lane rather than riding along with ``python``.
 _INSTALLER_PATHS = ("scripts/tests/",)
-_INSTALLER_FILES = {"scripts/install.ps1", "scripts/install.cmd"}
+_INSTALLER_FILES = {
+    "scripts/install.ps1",
+    "scripts/install.cmd",
+    "scripts/ci/test_install_ps1_path_migration.ps1",
+}
+
 
 def _is_docs(p: str) -> bool:
     if p.startswith(("skills/", "optional-skills/")):

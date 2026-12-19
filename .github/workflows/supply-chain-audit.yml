@@ -12,8 +12,8 @@ name: Supply Chain Audit
 # Path-gating is handled centrally by the ``ci.yml`` orchestrator's
 # ``detect`` job. The orchestrator passes ``scan`` / ``deps`` booleans as
 # inputs; this workflow's jobs gate on those inputs instead of re-computing
-# the diff. MCP catalog review was previously here but has moved to
-# ``review-labels.yml`` so it can be rerun independently.
+# the diff. The separate review gate in ci.yml checks the live
+# label for all critical findings, including install hooks.
 
 on:
   workflow_call:
@@ -52,8 +52,6 @@ jobs:
       - name: Scan diff for critical patterns
         id: scan
         if: inputs.scan
-        env:
-          CI_REVIEWED: ${{ contains(github.event.pull_request.labels.*.name, 'ci-reviewed') }}
         run: |
           set -euo pipefail
 
@@ -97,10 +95,7 @@ jobs:
           # same name (e.g. hermes_cli/setup.py — the CLI setup wizard) is unrelated
           # and produced false positives that trained reviewers to ignore the scanner.
           SETUP_HITS=$(echo "$CHANGED" | grep -E '^(setup\.py|setup\.cfg|sitecustomize\.py|usercustomize\.py|__init__\.pth)$' || true)
-          # A maintainer-applied ci-reviewed label records the manual review
-          # required for intentional changes to an install hook. The scanner
-          # still blocks every unreviewed addition or modification.
-          if [ -n "$SETUP_HITS" ] && [ "$CI_REVIEWED" != "true" ]; then
+          if [ -n "$SETUP_HITS" ]; then
             FINDINGS+=("- Install hook added or modified")
           fi
 
@@ -112,7 +107,6 @@ jobs:
           fi
 
       - name: Check for unbounded PyPI deps
-        id: bounds
         if: "!cancelled() && inputs.deps"
         run: |
           set -euo pipefail
@@ -134,25 +128,7 @@ jobs:
           UNBOUNDED=$(echo "$ADDED" | grep -oE '"[a-zA-Z0-9_-]+(\[[^\]]*\])?>=[ 0-9.]+"' | grep -v ',<' || true)
 
           if [ -n "$UNBOUNDED" ]; then
-            jq -cn --arg detail "$UNBOUNDED" '[{
-              source: "supply chain", results: [{
-                kind: "action_required", title: "Unbounded PyPI dependencies",
-                summary: "This PR adds PyPI dependencies without upper bounds.",
-                detail: $detail,
-                how_to_fix: "Add an upper bound below the next major version per CONTRIBUTING.md."
-              }]
-            }]' > review-status.json
-            echo "::error::PyPI dependencies without upper bounds detected."
+            echo "::error::PyPI dependencies require an upper bound below the next major version."
+            printf '%s\n' "$UNBOUNDED" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-
-      - name: Upload dependency findings for the PR summary
-        if: failure() && steps.bounds.outcome == 'failure' && github.event.pull_request.head.repo.full_name == github.repository
-        continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: review-status-supply-chain
-          path: review-status.json
-          retention-days: 1
-          overwrite: true
-          if-no-files-found: ignore

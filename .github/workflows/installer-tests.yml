@@ -1,11 +1,5 @@
 name: Installer tests
 
-# scripts/install.ps1's PowerShell tests. They exercise the installer as a real
-# subprocess, and every path contract they assert (8.3 short-name aliases,
-# Git Bash layouts, provider-cmdlet behavior) is Windows-specific — so they need
-# a Windows runner. Before this workflow existed the files were in the tree but
-# nothing ever ran them.
-
 on:
   workflow_call:
 
@@ -36,3 +30,8 @@ jobs:
       - name: 8.3 short-path normalization (Windows PowerShell 5.1)
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-install-ps1-longpath.ps1
+
+      - name: Managed Node user PATH migration
+        if: "!cancelled()"
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/ci/test_install_ps1_path_migration.ps1

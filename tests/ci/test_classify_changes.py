@@ -8,9 +8,14 @@ change could have broken.
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
+import yaml
 
 _PATH = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "classify_changes.py"
 _spec = importlib.util.spec_from_file_location("classify_changes", _PATH)
@@ -95,6 +100,10 @@ CASES = {
     # install.ps1 is a shell script Python never imports, but it's also not
     # provably prose, so python stays on (fail-open) alongside the Windows lane.
     "install.ps1 → installer": (["scripts/install.ps1"], _lanes(python=True, installer=True)),
+    "installer PATH migration": (
+        ["scripts/ci/test_install_ps1_path_migration.ps1"],
+        _lanes(python=True, installer=True),
+    ),
     "installer test → installer": (
         ["scripts/tests/test-install-ps1-longpath.ps1"],
         _lanes(python=True, installer=True),
@@ -159,7 +168,7 @@ CASES = {
         _lanes(frontend=True, ci_review=True),
     ),
     "workflow yml → ci_review (also fail-open all)": (
-        [".github/workflows/typecheck.yml"],
+        [".github/workflows/js-tests.yml"],
         DEFAULT,
     ),
     "composite action → ci_review (also fail-open all)": (
@@ -173,7 +182,7 @@ CASES = {
     ),
     # Fail open: CI-config / empty / blank diffs run everything.
     ".github change → all": ([".github/workflows/tests.yml"], DEFAULT),
-    "action change → all": ([".github/actions/detect-changes/action.yml"], DEFAULT),
+    "dependabot change → all": ([".github/dependabot.yml"], DEFAULT),
     "empty diff → all": ([], DEFAULT),
     "blank lines → all": (["", "  "], DEFAULT),
 }
@@ -196,21 +205,18 @@ def test_ci_review_files_returns_only_sensitive_paths_sorted_and_unique():
     ]
 
 
-def test_required_gate_checks_every_lane_and_rejects_cancelled_jobs(tmp_path):
-    import json
-    import os
-    import shutil
-    import subprocess
+@pytest.fixture
+def ci_jobs():
+    workflow = _PATH.parents[2] / ".github" / "workflows" / "ci.yml"
+    return yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
 
-    import yaml
 
+def test_required_gate_checks_every_lane_and_rejects_cancelled_jobs(tmp_path, ci_jobs):
     if not shutil.which("bash") or not shutil.which("jq"):
         pytest.skip("CI gate requires bash and jq")
 
-    workflows = _PATH.parents[2] / ".github" / "workflows"
-    jobs = yaml.safe_load((workflows / "ci.yml").read_text(encoding="utf-8"))["jobs"]
-    gate = jobs["all-checks-pass"]
-    assert set(gate["needs"]) == jobs.keys() - {"all-checks-pass", "ci-timings"}
+    gate = ci_jobs["all-checks-pass"]
+    assert set(gate["needs"]) == ci_jobs.keys() - {"all-checks-pass"}
 
     for result in ("success", "skipped", "failure", "cancelled", "unknown"):
         needs = {"detect": {"result": "success"}, "tests": {"result": result}}
@@ -219,3 +225,31 @@ def test_required_gate_checks_every_lane_and_rejects_cancelled_jobs(tmp_path):
             env={**os.environ, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "NEEDS": json.dumps(needs)},
         )
         assert (proc.returncode == 0) == (result in ("success", "skipped"))
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="Review gate requires bash")
+@pytest.mark.parametrize("labels,api_status,allowed", [
+    ("other\nci-reviewed", 0, True),
+    ("", 0, False),
+    ("ci-reviewed-later", 0, False),
+    ("ci-reviewed", 1, False),
+])
+def test_review_gate_requires_exact_live_label(ci_jobs, labels, api_status, allowed):
+    step = ci_jobs["review-labels"]["steps"][0]
+    # A rerun gets the original event. Only the API has the current labels.
+    script = 'gh() { echo "$LABELS"; return "$API_STATUS"; }\n' + step["run"]
+    result = subprocess.run(
+        ["bash", "-e", "-c", script],
+        env={
+            "PATH": os.environ["PATH"],
+            "GITHUB_REPOSITORY": "example/project",
+            "PR": "1",
+            "LABELS": labels,
+            "API_STATUS": str(api_status),
+            "CI_REVIEW": "true",
+            "CI_FILES": "[]",
+            "MCP_CATALOG": "false",
+            "SUPPLY_CHAIN": "false",
+        },
+    )
+    assert (result.returncode == 0) == allowed

@@ -1,18 +1,10 @@
 name: CI
 
-# Orchestrator workflow. Runs ``detect-changes`` once, then conditionally
-# calls the sub-workflows that a PR can actually affect. A final
-# ``all-checks-pass`` gate job aggregates results so branch protection only
-# needs to require a single check.
-#
-# Sub-workflows are triggered via ``workflow_call`` and keep their own job
-# definitions, matrices, and concurrency settings. They no longer have
-# ``push:`` / ``pull_request:`` triggers of their own — everything flows
-# through this file.
+# Detect affected areas once. Branch protection only needs the final
+# all-checks-pass job, which aggregates every selected check.
 #
 # SECURITY: this workflow runs PR-controlled actions, workflows, and code.
-# Do not add ``secrets: inherit`` or GitHub App credentials here. Trusted
-# main-only automation uses protected environments in its own workflows.
+# Do not add ``secrets: inherit`` or GitHub App credentials here.
 
 on:
   pull_request:
@@ -22,7 +14,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read # only the trusted completion workflow posts comments
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -52,9 +43,10 @@ jobs:
       mcp_catalog: ${{ steps.classify.outputs.mcp_catalog }}
       ci_review: ${{ steps.classify.outputs.ci_review }}
       ci_review_files: ${{ steps.classify.outputs.ci_review_files }}
-      event_name: ${{ github.event_name }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       - name: Reject committed PR infographic images
         run: |
           git ls-files -z | python3 -c '
@@ -65,9 +57,33 @@ jobs:
               sys.exit(f"Keep PR infographics in the PR description. Untrack {images!r}")'
       - name: Detect affected areas
         id: classify
-        uses: ./.github/actions/detect-changes
-        with:
-          github-token: ${{ github.token }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
+          FORCED: ${{ github.event.forced }}
+        run: |
+          set -euo pipefail
+          changed=""
+          if [[ "$EVENT_NAME" == pull_request || ( "$EVENT_NAME" == push && "$FORCED" != true && "$BASE_SHA" != 0000000000000000000000000000000000000000 ) ]]; then
+            # The compare API returns files only on page one, capped at 300.
+            # Include both sides of renames. Never trust a partial or malformed diff.
+            for attempt in 1 2 3; do
+              if changed=$(gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA" |
+                  jq -r '.files | if type == "array" and length < 300 then
+                    .[] | .filename, (.previous_filename // empty)
+                  else empty end'); then
+                break
+              fi
+              changed=""
+              if [[ "$attempt" != 3 ]]; then sleep 5; fi
+            done
+          fi
+          if [[ -z "$changed" ]]; then echo "No reliable diff, running full validation"; fi
+          printf '%s\n' "$changed" | python3 scripts/ci/classify_changes.py
 
   # ─────────────────────────────────────────────────────────────────────
   # Lane-gated sub-workflows. Each runs in parallel after detect finishes.
@@ -155,10 +171,11 @@ jobs:
   history-check:
     name: Check PR history
     needs: detect
-    if: needs.detect.outputs.event_name == 'pull_request'
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/history-check.yml
     with:
       check_contributors: ${{ needs.detect.outputs.python == 'true' }}
+      npm_lock: ${{ needs.detect.outputs.npm_lock == 'true' }}
 
   uv-lockfile:
     name: Check uv.lock
@@ -171,12 +188,6 @@ jobs:
     if: needs.detect.outputs.uv_lock == 'true'
     uses: ./.github/workflows/uv-lockfile-check.yml
 
-  lockfile-diff:
-    name: package-lock.json diff
-    needs: detect
-    if: needs.detect.outputs.event_name == 'pull_request' && needs.detect.outputs.npm_lock == 'true'
-    uses: ./.github/workflows/lockfile-diff.yml
-
   docker-lint:
     name: Lint Docker scripts
     needs: detect
@@ -186,7 +197,7 @@ jobs:
   supply-chain:
     name: Supply-chain scan
     needs: detect
-    if: needs.detect.outputs.event_name == 'pull_request' && (needs.detect.outputs.scan == 'true' || needs.detect.outputs.deps == 'true')
+    if: github.event_name == 'pull_request' && (needs.detect.outputs.scan == 'true' || needs.detect.outputs.deps == 'true')
     uses: ./.github/workflows/supply-chain-audit.yml
     with:
       scan: ${{ needs.detect.outputs.scan == 'true' }}
@@ -195,13 +206,41 @@ jobs:
   review-labels:
     name: Review label gate
     needs: [detect, supply-chain]
-    if: always() && needs.detect.outputs.event_name == 'pull_request' && (needs.detect.outputs.ci_review == 'true' || needs.detect.outputs.mcp_catalog == 'true' || needs.supply-chain.outputs.critical_findings == 'true')
-    uses: ./.github/workflows/review-labels.yml
-    with:
-      ci_review: ${{ needs.detect.outputs.ci_review == 'true' }}
-      ci_review_files: ${{ needs.detect.outputs.ci_review_files }}
-      mcp_catalog: ${{ needs.detect.outputs.mcp_catalog == 'true' }}
-      supply_chain: ${{ needs.supply-chain.outputs.critical_findings == 'true' }}
+    if: >-
+      always() && github.event_name == 'pull_request' &&
+      (needs.detect.outputs.ci_review == 'true' ||
+       needs.detect.outputs.mcp_catalog == 'true' ||
+       needs.supply-chain.outputs.critical_findings == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    timeout-minutes: 2
+    steps:
+      - name: Require maintainer review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          CI_REVIEW: ${{ needs.detect.outputs.ci_review }}
+          CI_FILES: ${{ needs.detect.outputs.ci_review_files }}
+          MCP_CATALOG: ${{ needs.detect.outputs.mcp_catalog }}
+          SUPPLY_CHAIN: ${{ needs.supply-chain.outputs.critical_findings }}
+        run: |
+          set -euo pipefail
+          if [[ "$CI_REVIEW" == true ]]; then
+            echo "Review workflow permissions and executable configuration. Sensitive paths: $CI_FILES"
+          fi
+          if [[ "$MCP_CATALOG" == true ]]; then
+            echo "Review MCP commands, pinned sources and requested credentials."
+          fi
+          if [[ "$SUPPLY_CHAIN" == true ]]; then
+            echo "Review the critical findings in the supply-chain scan summary."
+          fi
+          # Selective reruns replay the original event, so fetch current labels.
+          labels=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '.labels[].name')
+          if ! grep -Fxq 'ci-reviewed' <<< "$labels"; then
+            echo "::error::Maintainer review required. Add the ci-reviewed label after verification."
+            exit 1
+          fi
 
   osv-scanner:
     name: OSV scan
@@ -228,7 +267,6 @@ jobs:
       - docs-site
       - history-check
       - uv-lockfile
-      - lockfile-diff
       - docker-lint
       - supply-chain
       - review-labels
@@ -244,45 +282,3 @@ jobs:
         run: |
           jq -r 'to_entries[] | "- \(.key) — \(.value.result)"' <<< "$NEEDS" >> "$GITHUB_STEP_SUMMARY"
           jq -e '.detect.result == "success" and all(.[].result; . == "success" or . == "skipped")' <<< "$NEEDS"
-
-  ci-timings:
-    name: CI timing report
-    permissions:
-      actions: read
-      contents: read
-    needs: [all-checks-pass]
-    if: always() && github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
-      - name: Collect timings and generate report
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          python3 scripts/ci/timings_report.py \
-            --output ci-timings-report.html \
-            --json-out ci-timings.json \
-            --summary-out ci-timings-summary.md
-
-      - name: Upload HTML report
-        # Advisory report — artifact-service blips must not fail the job.
-        continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        id: ci-timings-html
-        with:
-          name: ci-timings-report
-          path: ci-timings-report.html
-          retention-days: 14
-
-      - name: Output summary
-        env:
-          REPORT_URL: ${{ steps.ci-timings-html.outputs.artifact-url}}
-        run: |
-          {
-            echo "# CI Timing report"
-            echo "[View the full interactive report]($REPORT_URL)"
-          } >> "$GITHUB_STEP_SUMMARY"
-          cat ci-timings-summary.md >> "$GITHUB_STEP_SUMMARY"

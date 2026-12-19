@@ -7,9 +7,6 @@ name: Lint (ruff + ty)
 #      ``[tool.ruff.lint.select]`` (currently PLW1514). Failure blocks merge.
 #      Separate job so the advisory diff still runs even when enforcement
 #      fails.
-#
-# CI-sensitive file review was previously here as a ``ci-review`` job but
-# has moved to ``review-labels.yml`` so it can be rerun independently.
 
 on:
   workflow_call:
@@ -113,7 +110,7 @@ jobs:
     # ``read_text()`` / ``write_text()`` calls that default to locale
     # encoding on Windows. Failure here blocks merge; the advisory
     # ``lint-diff`` job above runs independently so reviewers still get
-    # the diff comment even when enforcement fails.
+    # the diff summary even when enforcement fails.
     name: Ruff and Windows footguns (blocking)
     runs-on: ubuntu-latest
     timeout-minutes: 10

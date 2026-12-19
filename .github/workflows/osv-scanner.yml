@@ -18,10 +18,6 @@ name: OSV-Scanner
 # Findings land in the repo's Security tab (Code Scanning > OSV-Scanner).
 # fail-on-vuln is disabled so the job does not block merges on pre-existing
 # vulnerabilities in pinned deps that we may need to patch deliberately.
-#
-# The reusable workflow can't emit custom outputs, so a wrapper job
-# downloads the SARIF result and summarizes the vulnerability count into
-# a review_status for the unified PR comment.
 
 on:
   workflow_call:
@@ -50,52 +46,5 @@ jobs:
         --lockfile=website/package-lock.json
         --lockfile=plugins/platforms/photon/sidecar/package-lock.json
         --lockfile=scripts/whatsapp-bridge/package-lock.json
-      # The upstream reusable workflow uploads this exact file under its
-      # fixed artifact name, which the wrapper downloads below.
       results-file-name: osv-results.sarif
       fail-on-vuln: false
-
-  emit-status:
-    name: Emit review status
-    runs-on: ubuntu-latest
-    needs: scan
-    # Only same-repository PRs have a summary consumer. The scan itself
-    # publishes SARIF on all events, including the independent weekly run.
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    steps:
-      - name: Download SARIF result
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: OSV Scanner SARIF file
-          path: /tmp/osv-results
-        continue-on-error: true
-
-      - name: Summarize findings for the PR
-        id: emit
-        run: |
-          report=/tmp/osv-results/osv-results.sarif
-          if [ ! -f "$report" ]; then
-            echo "::warning::OSV produced no SARIF report for the PR summary"
-            exit 0
-          fi
-          jq -c '
-            [.runs[]?.results[]?] as $issues |
-            if ($issues | length) == 0 then [] else [{
-              source: "osv scan", results: [{
-                kind: "warning", title: "OSV vulnerability scan",
-                summary: "Known vulnerabilities in pinned dependencies: \($issues | length)",
-                detail: ($issues[:20] | map("- \(.ruleId) in \(.locations[0].physicalLocation.artifactLocation.uri // "unknown file")") | join("\n")),
-                how_to_fix: "Review the findings in the Security tab and update affected pins."
-              }]
-            }] end' "$report" > review-status.json
-
-      - name: Upload review status artifact
-        if: always() && steps.emit.outcome != 'skipped'
-        continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: review-status-osv-scanner
-          path: review-status.json
-          retention-days: 1
-          overwrite: true
-          if-no-files-found: ignore

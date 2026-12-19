@@ -1,8 +1,11 @@
-name: PR history and attribution
+name: PR history and dependency changes
 
 on:
   workflow_call:
     inputs:
+      npm_lock:
+        type: boolean
+        required: true
       check_contributors:
         type: boolean
         required: true
@@ -28,25 +31,21 @@ jobs:
           # has unrelated history. Check the actual branch tip instead.
           if ! git merge-base origin/main "$PR_HEAD"; then
             echo "::error::This PR has no common ancestor with main. Reapply the changes on a branch based on main."
-            echo '[{"source":"unrelated histories","results":[{"kind":"action_required","title":"Unrelated histories","summary":"This branch has no common ancestor with main.","how_to_fix":"Reapply the changes on a branch based on main."}]}]' > review-status.json
             exit 1
           fi
 
       - name: Check contributor mappings
         if: inputs.check_contributors
-        run: |
-          if ! python3 scripts/audit_pr_attribution.py; then
-            echo '[{"source":"contributor attribution","results":[{"kind":"action_required","title":"Contributor attribution failed","summary":"See the check log for missing contributor mappings.","how_to_fix":"Run python3 scripts/audit_pr_attribution.py --fix on the PR branch and review any mappings."}]}]' > review-status.json
-            exit 1
-          fi
+        run: python3 scripts/audit_pr_attribution.py
 
-      - name: Upload findings for the PR summary
-        if: failure() && github.event.pull_request.head.repo.full_name == github.repository
-        continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
-        with:
-          name: review-status-history-check
-          path: review-status.json
-          retention-days: 1
-          overwrite: true
-          if-no-files-found: ignore
+      # Reuse the full history checkout. Compare the PR itself, excluding
+      # changes on the target branch since the PR was opened.
+      - name: Summarize npm dependency changes
+        if: "!cancelled() && inputs.npm_lock"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          merge_base=$(git merge-base "$BASE" "$HEAD_SHA")
+          python3 scripts/ci/lockfile_diff.py --base "$merge_base" --head "$HEAD_SHA" \
+            --output "$GITHUB_STEP_SUMMARY"

@@ -2,10 +2,6 @@
 #
 # Run:  pwsh -NoProfile -File scripts/ci/test_install_ps1_path_migration.ps1
 #
-# Not wired into the default CI lane — the Linux runners have no PowerShell
-# host. It runs on any machine with pwsh (including via nixpkgs#powershell),
-# and on a Windows runner if one is ever added.
-#
 # This is NOT a source-regex test. It parses install.ps1, lifts the real
 # Set-ManagedNodeFirstOnUserPath body out of the AST, and rewrites *only* the
 # two registry calls into an in-memory store so the actual shipped logic —
