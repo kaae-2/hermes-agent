@@ -1,0 +1,21 @@
+name: Python test environment
+description: Install the pinned Python and all test providers before hermetic collection.
+runs:
+  using: composite
+  steps:
+    - name: Install uv
+      uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
+      with:
+        version: "0.9.28"
+        enable-cache: true
+        cache-dependency-glob: |
+          pyproject.toml
+          uv.lock
+    - name: Set up Python 3.11
+      uses: ./.github/actions/retry
+      with:
+        command: uv python install 3.11
+    - name: Install dependencies
+      uses: ./.github/actions/retry
+      with:
+        command: uv sync --locked --python 3.11 --extra all --extra dev --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra hindsight --extra parallel-web

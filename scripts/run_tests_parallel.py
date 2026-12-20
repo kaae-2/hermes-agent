@@ -805,7 +805,7 @@ def main() -> int:
             "LPT on cached durations, and print a JSON matrix to stdout "
             "then exit (no tests run). The JSON has the shape "
             "'{\"slices\": [{\"index\": 1, \"files\": [\"tests/foo.py\", ...]}, ...]}' "
-            "so the CI generate job can feed it directly into a matrix."
+            "so the CI detection job can feed it directly into a matrix."
         ),
     )
     parser.add_argument(
@@ -948,7 +948,7 @@ def main() -> int:
 
     repo_root = Path(__file__).resolve().parent.parent
 
-    # --files: explicit file list from the CI generate job — skip discovery.
+    # --files: explicit file list from the CI detection job — skip discovery.
     if args.files:
         files = [repo_root / f for f in _split_pathspec(args.files)]
         roots = []

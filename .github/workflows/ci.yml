@@ -37,6 +37,7 @@ jobs:
       caprover: ${{ steps.classify.outputs.caprover }}
       backport: ${{ steps.classify.outputs.backport }}
       python: ${{ steps.classify.outputs.python }}
+      test_matrix: ${{ steps.slices.outputs.matrix }}
       frontend: ${{ steps.classify.outputs.frontend }}
       site: ${{ steps.classify.outputs.site }}
       scan: ${{ steps.classify.outputs.scan }}
@@ -95,6 +96,20 @@ jobs:
           if [[ -z "$changed" ]]; then echo "No reliable diff, running full validation"; fi
           printf '%s\n' "$changed" | python3 scripts/ci/classify_changes.py
 
+      - name: Restore duration cache
+        if: steps.classify.outputs.python == 'true'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: test_durations.json
+          key: test-durations
+          restore-keys: test-durations-
+      - name: Balance Python test files
+        if: steps.classify.outputs.python == 'true'
+        id: slices
+        run: |
+          matrix=$(python3 scripts/run_tests_parallel.py --generate-slices 6)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   # ─────────────────────────────────────────────────────────────────────
   # Lane-gated sub-workflows. Each runs in parallel after detect finishes.
   # Skipped workflows (if condition is false) don't spin up runners.
@@ -146,7 +161,7 @@ jobs:
     if: needs.detect.outputs.python == 'true'
     uses: ./.github/workflows/tests.yml
     with:
-      slice_count: 6
+      test_matrix: ${{ needs.detect.outputs.test_matrix }}
 
   # macOS + Windows lanes. The main `tests` lane above is Linux-only, and
   # the OS-marked tests it collects are skipped there by design (see the

@@ -274,3 +274,21 @@ def test_pnpm_recipe_inputs_select_the_existing_dashboard_lane():
         lanes = classify([name])
         assert lanes["caprover"], name
         assert not lanes["python"], name
+
+
+def test_detector_passes_each_test_file_to_exactly_one_slice(ci_jobs, tmp_path):
+    if not shutil.which("bash"):
+        pytest.skip("CI detector requires bash")
+    root = _PATH.parents[2]
+    output = tmp_path / "outputs"
+    step = next(s for s in ci_jobs["detect"]["steps"] if s.get("id") == "slices")
+    assert "steps.classify.outputs.python" in step["if"]
+    assert "steps.slices.outputs.matrix" in ci_jobs["detect"]["outputs"]["test_matrix"]
+    assert "needs.detect.outputs.test_matrix" in ci_jobs["tests"]["with"]["test_matrix"]
+    subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True,
+                   env={**os.environ, "GITHUB_OUTPUT": str(output), "HERMES_TEST_PATHS": "tests/ci"})
+    key, payload = output.read_text().strip().split("=", 1)
+    assert key == "matrix"
+    slices = json.loads(payload)["slice"]
+    paths = [path for group in slices for path in group["files"].split(":") if path]
+    assert sorted(paths) == sorted(p.relative_to(root).as_posix() for p in (root / "tests/ci").glob("test_*.py"))
