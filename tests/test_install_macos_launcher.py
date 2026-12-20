@@ -63,11 +63,16 @@ def test_venv_launcher_bypasses_uv_console_script_that_requires_realpath(tmp_pat
             'get_command_link_display_dir() { printf "%s" "$COMMAND_LINK_DIR"; }',
             "log_info() { :; }",
             "log_success() { :; }",
+            "log_warn() { :; }",
             _setup_path_function(),
             "setup_path",
         ]
     )
-    env = os.environ | {
+    # setup_path can edit login files. Exercise a clean home with no shell config.
+    env = {
+        "HOME": str(tmp_path),
+        "SHELL": "/bin/bash",
+        "PATH": os.environ["PATH"],
         "USE_VENV": "true",
         "INSTALL_DIR": str(install_dir),
         "DISTRO": "macos",
@@ -77,7 +82,7 @@ def test_venv_launcher_bypasses_uv_console_script_that_requires_realpath(tmp_pat
 
     completed = subprocess.run(
         [command_dir / "hermes", "--version"],
-        env=os.environ | {"LAUNCH_RESULT": str(result)},
+        env=env | {"LAUNCH_RESULT": str(result)},
         text=True,
         capture_output=True,
     )
