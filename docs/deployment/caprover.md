@@ -20,7 +20,7 @@ bash deploy/verify.sh ../hermes-caprover.tar
 
 The optional output is a CapRover build context. Without a filename the
 command verifies and discards the tar. The build downloads pinned images and
-locked npm dependencies as needed. The smoke test runs the image's default
+locked dependencies as needed. The smoke test runs the image's default
 entrypoint with networking disabled, temporary `/opt/data`, generated test
 credentials and no published ports. It checks gateway health, model-list
 authorization, dashboard login and the served JavaScript before writing the
@@ -28,11 +28,11 @@ verified tar. The command never deploys. Configure the app separately using
 `.env.caprover.example` as a reference.
 
 [The overlay lock](../../deploy/overlay.json) pins the public dashboard source
-commit and the SHA-256 of the entire normalized context. The package contains
-only the two root npm manifests, `web/`, `apps/shared/`, `captain-definition`
-and `Dockerfile.caprover`. Both source trees come from Git. Local untracked
-files, scripts, workflows and runtime state stay out. Keep the whole web tree
-because Tailwind scans files outside the import graph.
+commit and the SHA-256 of the entire normalized context. The current npm
+package contains only the two root npm manifests, `web/`, `apps/shared/`,
+`captain-definition` and `Dockerfile.caprover`. The dashboard sources come
+from Git. Local untracked files, workflows and runtime state stay out.
+Keep the whole web tree because Tailwind scans files outside the import graph.
 
 The [Dockerfile](../../Dockerfile.caprover) pins both images by digest. It
 runs the dashboard API tests (including gated OAuth), compiles the dashboard
@@ -44,19 +44,29 @@ the input tar, not Docker timestamps or image attestations.
 ## Testing an upstream dashboard candidate
 
 Run this on demand before changing any pins. Use a release tag or a full
-commit SHA. Start with the context check, then run the full check on a
-reviewed commit. The Docker build executes the candidate's npm scripts.
+commit SHA. Start with the context check, then review the resolved commit
+before the full check. The Docker build executes candidate scripts and
+downloads dependencies. Only the runtime smoke test runs offline.
 
 ```sh
 bash deploy/verify.sh --candidate v0.23.6 --context-only
-bash deploy/verify.sh --candidate "$(jq -r .dashboard.upstream deploy/overlay.json)"
+bash deploy/verify.sh --candidate a6d60eda2aa6d0bf59189a79647ca8e35600a141
 ```
 
-The first example deliberately fails. That release has `pnpm-lock.yaml`
-and lacks the `package-lock.json` required by the current `npm ci` recipe.
-Review the workspace inputs and build commands before attempting a port.
-The second example checks the current pin as a baseline. Substitute the
-resolved candidate SHA to test a compatible release.
+The SHA above is the commit for v0.23.6. Confirm it matches the first
+command's output. A context-only check validates the package and reports
+its digest without installing dependencies or running tests.
+
+The selected Git tree must have exactly one root lockfile. With
+`package-lock.json` the original Node 22 and `npm ci` recipe applies.
+With `pnpm-lock.yaml` the packager combines the [Node 26 builder](../../deploy/Dockerfile.pnpm)
+with the same pinned runtime stage. It includes `pnpm-workspace.yaml`,
+`pm/lock.json`, the root and workspace `.npmrc` files (only
+`engine-strict=true` is accepted), and three scripts from `scripts/build/`
+listed below. The builder checks the native pnpm download against the
+upstream SHA-256, installs the web workspace and its dependencies with a
+frozen lockfile, runs the API tests and builds with the tracked favicon.
+No local Node or pnpm installation is needed.
 
 On a fork with Actions available, run CI manually with a reviewed
 `dashboard_candidate` to run only the dashboard probe. The job reports
@@ -74,18 +84,23 @@ alone and never deploys.
 
 ## Reviewing an upgrade
 
-1. Review the upstream commit and both image digests. For a dashboard change,
-   compare the tracked inputs with the candidate using
-   `git diff <commit> -- web apps/shared package.json package-lock.json`.
-   They must match. The gated OAuth fix is already in the pinned source.
+1. Review the upstream commit, builder and runtime digests. To promote a
+   candidate, first sync the tracked dashboard inputs to the reviewed
+   commit. Remove the old lockfile if changing package managers. Check
+   `git diff <commit> -- web apps/shared package.json package-lock.json pnpm-lock.yaml`.
+   For pnpm also check
+   `git diff <commit> -- .npmrc pnpm-workspace.yaml pm/lock.json scripts/build/web.mjs scripts/build/frontend-common.mjs scripts/build/freshness.mjs`.
+   The applicable diffs must be empty. When switching to pnpm, add the new
+   root files and build scripts to the CapRover CI path filter so future
+   changes to those files alone trigger verification.
    Keep the pin local with `git fetch --no-tags --depth=1 origin <commit>`
    if working in a shallow clone.
-2. Update the full `dashboard.upstream` commit and any changed Dockerfile
-   digests. Run `python3 deploy/package.py ../candidate.tar` to check the
-   context without Docker. A changed context prints the proposed digest and
-   exits without writing. Review the input diff before updating
-   `dashboard.context_sha256`. Missing commits, tracked drift, links,
-   unexpected file types and floating images also stop packaging.
+2. Set `dashboard.upstream` to the full reviewed commit and
+   `dashboard.context_sha256` to the digest from the successful full probe.
+   A dashboard upgrade can keep the existing runtime digest. If either
+   image changes, repeat the probe before recording the new digest.
+   Missing commits, tracked drift, links, unexpected file types and
+   floating images also stop packaging.
 3. Run `bash deploy/verify.sh` again. The existing CapRover CI job runs
    this check on deployment input changes. Keep the last working package
    and its pins for rollback. Test data migrations separately with backups.

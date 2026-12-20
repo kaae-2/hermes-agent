@@ -13,7 +13,18 @@ import tempfile
 UPSTREAM = "https://github.com/NousResearch/hermes-agent.git"
 ROOT = Path(__file__).resolve().parents[1]
 # tsc includes tests and Tailwind scans even non-imported files in web/.
-INPUTS = ("package.json", "package-lock.json", "apps/shared", "web")
+COMMON_INPUTS = ("package.json", "apps/shared", "web")
+NPM_INPUTS = ("package-lock.json",)
+PNPM_INPUTS = (
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "pm/lock.json",
+    ".npmrc",
+    "scripts/build/web.mjs",
+    "scripts/build/frontend-common.mjs",
+    "scripts/build/freshness.mjs",
+)
+NPMRC = {".npmrc", "web/.npmrc", "apps/shared/.npmrc"}
 SUFFIXES = {
     ".md",
     ".js",
@@ -31,25 +42,54 @@ SUFFIXES = {
 def build_context(root: Path, base: str) -> bytes:
     if not re.fullmatch("[0-9a-f]{40}", base):
         raise ValueError("dashboard upstream must be a full Git commit")
-    # Refuse to silently discard a fork change when reconstructing from upstream.
     git = ["git", "-C", str(root)]
     subprocess.run([*git, "cat-file", "-e", base + "^{commit}"], check=True)
-    if subprocess.run([*git, "diff", "--quiet", base, "--", *INPUTS]).returncode:
-        raise ValueError(
-            "dashboard differs from upstream pin; review the source delta before packaging"
-        )
-    return _archive_context(root, root, base)
+    return _archive_context(root, root, base, check_checkout=True)
 
 
-def _archive_context(root: Path, repo: Path, base: str) -> bytes:
+def _recipe(root: Path, pnpm: bool) -> bytes:
     recipe = (root / "Dockerfile.caprover").read_bytes()
+    node = b"node:22-bookworm-slim"
+    if pnpm:
+        # Share the entire runtime stage, including its image pin and entrypoint.
+        builder = (root / "deploy/Dockerfile.pnpm").read_bytes()
+        _, marker, runtime = recipe.partition(b"\nFROM nousresearch/")
+        recipe = builder + marker + runtime
+        node = b"node:26-bookworm-slim"
     images = re.findall(rb"^FROM (\S+)", recipe, re.MULTILINE)
-    names = (b"node:22-bookworm-slim", b"nousresearch/hermes-agent")
+    names = (node, b"nousresearch/hermes-agent")
     if len(images) != len(names) or not all(
         re.fullmatch(name + rb"@sha256:[0-9a-f]{64}", image)
         for name, image in zip(names, images)
     ):
         raise ValueError("expected digest-pinned Node and Hermes images")
+    return recipe
+
+
+def _archive_context(
+    root: Path, repo: Path, base: str, *, check_checkout: bool = False
+) -> bytes:
+    git = ["git", "-C", str(repo)]
+    candidates = (*COMMON_INPUTS, *NPM_INPUTS, *PNPM_INPUTS)
+    paths = subprocess.check_output(
+        [*git, "ls-tree", "--name-only", base, "--", *candidates],
+        text=True,
+    ).splitlines()
+    pnpm = "pnpm-lock.yaml" in paths
+    if pnpm and "package-lock.json" in paths:
+        raise ValueError("ambiguous dashboard inputs: both npm and pnpm lockfiles")
+    inputs = COMMON_INPUTS + (PNPM_INPUTS if pnpm else NPM_INPUTS)
+    missing = sorted(set(inputs) - set(paths))
+    if missing:
+        raise ValueError(f"missing dashboard inputs: {', '.join(missing)}")
+    # Also reject a tracked switch of package manager in the release checkout.
+    other_lock = "package-lock.json" if pnpm else "pnpm-lock.yaml"
+    diff = [*git, "diff", "--quiet", base, "--", *inputs, other_lock]
+    if check_checkout and subprocess.run(diff).returncode:
+        raise ValueError(
+            "dashboard differs from upstream pin; review the source delta before packaging"
+        )
+    recipe = _recipe(root, pnpm)
     descriptor = (root / "captain-definition").read_bytes()
     if json.loads(descriptor) != {
         "schemaVersion": 2,
@@ -58,35 +98,51 @@ def _archive_context(root: Path, repo: Path, base: str) -> bytes:
     }:
         raise ValueError("unexpected CapRover descriptor or dashboard port")
 
-    git = ["git", "-C", str(repo)]
-    paths = subprocess.check_output(
-        [*git, "ls-tree", "--name-only", base, "--", *INPUTS, "pnpm-lock.yaml"],
-        text=True,
-    ).splitlines()
-    missing = sorted(set(INPUTS) - set(paths))
-    if missing:
-        detail = (
-            " (found pnpm-lock.yaml, recipe requires npm ci)"
-            if "package-lock.json" in missing and "pnpm-lock.yaml" in paths
-            else ""
-        )
-        raise ValueError(f"missing dashboard inputs: {', '.join(missing)}{detail}")
-    archive = subprocess.check_output([*git, "archive", base, "--", *INPUTS])
+    archive = subprocess.check_output([*git, "archive", base, "--", *inputs])
     files = {"Dockerfile.caprover": recipe, "captain-definition": descriptor}
     with tarfile.open(fileobj=io.BytesIO(archive)) as source:
         for entry in source:
             if entry.isdir():
                 continue
             path = Path(entry.name)
+            allowed = path.suffix in SUFFIXES and not any(
+                p.startswith(".") for p in path.parts
+            )
+            if pnpm and (entry.name in PNPM_INPUTS or entry.name in NPMRC):
+                allowed = True
             if (
                 not entry.isfile()
                 or path.is_absolute()
-                or any(p.startswith(".") for p in path.parts)
                 or "node_modules" in path.parts
-                or path.suffix not in SUFFIXES
+                or not allowed
             ):
                 raise ValueError(f"unreviewed dashboard input: {entry.name}")
-            files[entry.name] = source.extractfile(entry).read()
+            data = source.extractfile(entry).read()
+            if entry.name in NPMRC:
+                settings = [
+                    line
+                    for line in data.splitlines()
+                    if line and not line.startswith(b"#")
+                ]
+                if settings != [b"engine-strict=true"]:
+                    raise ValueError(f"unreviewed npm settings: {entry.name}")
+            files[entry.name] = data
+
+    if pnpm:
+        required = {
+            *PNPM_INPUTS,
+            *NPMRC,
+            "web/package.json",
+            "apps/shared/package.json",
+            "web/src/lib/api.test.ts",
+            "web/public/favicon.ico",
+        }
+        missing = sorted(required - files.keys())
+        if missing:
+            raise ValueError(f"missing dashboard inputs: {', '.join(missing)}")
+        pin = json.loads(files["pm/lock.json"])["packages"]["pnpm"]
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin["version"]):
+            raise ValueError("expected an exact pnpm version in pm/lock.json")
 
     # Fixed ordering, permissions, uid/gid and mtime independent of checkout.
     output = io.BytesIO()

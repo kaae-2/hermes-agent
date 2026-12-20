@@ -1,0 +1,30 @@
+# Builder only. package.py appends the runtime stage from Dockerfile.caprover.
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS web_builder
+
+WORKDIR /src
+
+# Fetch only the native pnpm artifact pinned by upstream for this builder.
+COPY pm/lock.json pm/
+RUN node --input-type=module -e ' \
+    import { writeFileSync } from "node:fs"; \
+    import { createHash } from "node:crypto"; \
+    import lock from "./pm/lock.json" with { type: "json" }; \
+    const { version, artifacts } = lock.packages.pnpm; \
+    const platform = "linux-" + process.arch; \
+    const url = "https://registry.npmjs.org/@pnpm/exe." + platform + "/-/exe." + platform + "-" + version + ".tgz"; \
+    const { sha256 } = artifacts[platform].find(a => a.url === url); \
+    const response = await fetch(url, { redirect: "error" }); \
+    const data = Buffer.from(await response.arrayBuffer()); \
+    if (!response.ok || createHash("sha256").update(data).digest("hex") !== sha256) throw Error("Invalid pnpm artifact"); \
+    writeFileSync("/tmp/pnpm.tgz", data)' && \
+    tar -xzf /tmp/pnpm.tgz -C /usr/local/bin --strip-components=1 package/pnpm && \
+    pnpm --version
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY web/package.json web/.npmrc web/
+COPY apps/shared/ apps/shared/
+RUN pnpm install --frozen-lockfile --filter web...
+
+COPY scripts/build/ scripts/build/
+COPY web/ web/
+RUN cd web && pnpm test src/lib/api.test.ts && pnpm run build
