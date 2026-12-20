@@ -93,6 +93,9 @@ def pnpm(lab):
 
 def test_fetched_pnpm_tag_uses_reviewed_inputs_and_same_runtime(lab, pnpm, monkeypatch):
     lock = (lab / "deploy/overlay.json").read_bytes()
+    helper = "scripts/vitest-worker-slots.mjs"
+    pnpm[helper] = "export function workerSlotLimit() {}"
+    (lab / helper).write_text(pnpm[helper])
     target = commit(lab)
     payload = build_context(lab, target)
     with tarfile.open(fileobj=io.BytesIO(payload)) as package:

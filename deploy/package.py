@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # tsc includes tests and Tailwind scans even non-imported files in web/.
 COMMON_INPUTS = ("package.json", "apps/shared", "web")
 NPM_INPUTS = ("package-lock.json",)
+PNPM_OPTIONAL = ("scripts/vitest-worker-slots.mjs",)
 PNPM_INPUTS = (
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
@@ -70,7 +71,7 @@ def _archive_context(
     root: Path, repo: Path, base: str, *, check_checkout: bool = False
 ) -> bytes:
     git = ["git", "-C", str(repo)]
-    candidates = (*COMMON_INPUTS, *NPM_INPUTS, *PNPM_INPUTS)
+    candidates = (*COMMON_INPUTS, *NPM_INPUTS, *PNPM_INPUTS, *PNPM_OPTIONAL)
     paths = subprocess.check_output(
         [*git, "ls-tree", "--name-only", base, "--", *candidates],
         text=True,
@@ -79,12 +80,14 @@ def _archive_context(
     if pnpm and "package-lock.json" in paths:
         raise ValueError("ambiguous dashboard inputs: both npm and pnpm lockfiles")
     inputs = COMMON_INPUTS + (PNPM_INPUTS if pnpm else NPM_INPUTS)
+    if pnpm:
+        inputs += tuple(name for name in PNPM_OPTIONAL if name in paths)
     missing = sorted(set(inputs) - set(paths))
     if missing:
         raise ValueError(f"missing dashboard inputs: {', '.join(missing)}")
     # Also reject a tracked switch of package manager in the release checkout.
     other_lock = "package-lock.json" if pnpm else "pnpm-lock.yaml"
-    diff = [*git, "diff", "--quiet", base, "--", *inputs, other_lock]
+    diff = [*git, "diff", "--quiet", base, "--", *inputs, *PNPM_OPTIONAL, other_lock]
     if check_checkout and subprocess.run(diff).returncode:
         raise ValueError(
             "dashboard differs from upstream pin; review the source delta before packaging"

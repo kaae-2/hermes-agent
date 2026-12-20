@@ -25,6 +25,6 @@ COPY web/package.json web/.npmrc web/
 COPY apps/shared/ apps/shared/
 RUN pnpm install --frozen-lockfile --filter web...
 
-COPY scripts/build/ scripts/build/
+COPY scripts/ scripts/
 COPY web/ web/
-RUN cd web && pnpm test src/lib/api.test.ts && pnpm run build
+RUN cd web && VITEST_MAX_WORKERS=1 pnpm test src/lib/api.test.ts && pnpm run build

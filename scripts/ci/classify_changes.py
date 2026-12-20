@@ -47,6 +47,7 @@ _OVERLAY = "deploy/overlay.json"
 _CAPROVER = ("deploy/", "web/", "apps/shared/", "Dockerfile.caprover", ".dockerignore", "captain-definition")
 _CAPROVER_FILES = _ROOT_NPM | {
     ".npmrc", "pnpm-lock.yaml", "pnpm-workspace.yaml", "pm/lock.json",
+    "scripts/vitest-worker-slots.mjs",
     "scripts/build/web.mjs", "scripts/build/frontend-common.mjs", "scripts/build/freshness.mjs",
 }
 _BACKPORT = "backports/readable-alerts-v017/"

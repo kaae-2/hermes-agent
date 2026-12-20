@@ -268,9 +268,9 @@ def test_candidate_dispatch_only_runs_the_requested_probe(ci_jobs, tmp_path):
     assert all(emitted[lane] == str(value).lower() for lane, value in classify([]).items())
 
 def test_pnpm_recipe_inputs_select_the_existing_dashboard_lane():
-    from deploy.package import PNPM_INPUTS
+    from deploy.package import PNPM_INPUTS, PNPM_OPTIONAL
 
-    for name in PNPM_INPUTS:
+    for name in PNPM_INPUTS + PNPM_OPTIONAL:
         lanes = classify([name])
         assert lanes["caprover"], name
         assert not lanes["python"], name
