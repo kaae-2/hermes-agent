@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.caprover.example
+*.tar
+*.tar.gz
+*.tgz
+*.pem
+*.key
+.venv/
+__pycache__/
+.pytest_cache/
