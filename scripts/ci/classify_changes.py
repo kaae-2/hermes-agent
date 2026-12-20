@@ -45,6 +45,10 @@ _JS_LINT = {".prettierrc", ".prettierignore", "eslint.config.shared.mjs"}
 _DOCKER_META = ("docker/", ".hadolint.yaml", "Dockerfile", ".dockerignore", "captain-definition")
 _OVERLAY = "deploy/overlay.json"
 _CAPROVER = ("deploy/", "web/", "apps/shared/", "Dockerfile.caprover", ".dockerignore", "captain-definition")
+_CAPROVER_FILES = _ROOT_NPM | {
+    ".npmrc", "pnpm-lock.yaml", "pnpm-workspace.yaml", "pm/lock.json",
+    "scripts/build/web.mjs", "scripts/build/frontend-common.mjs", "scripts/build/freshness.mjs",
+}
 _BACKPORT = "backports/readable-alerts-v017/"
 _SITE = ("website/", "skills/", "optional-skills/")  # docs site + skill pages
 # Prose/frontend trees that can't touch Python. skills/ is excluded on purpose.
@@ -82,7 +86,7 @@ def _is_docs(p: str) -> bool:
 
 
 def _py_irrelevant(p: str) -> bool:
-    return _is_docs(p) or p in _ROOT_NPM or p in _JS_LINT or p.startswith(_PY_SKIP + _DOCKER_META + (_BACKPORT, "deploy/"))
+    return _is_docs(p) or p in _CAPROVER_FILES or p in _JS_LINT or p.startswith(_PY_SKIP + _DOCKER_META + (_BACKPORT, "deploy/"))
 
 
 def _is_scan(p: str) -> bool:
@@ -115,7 +119,7 @@ def classify(files: list[str]) -> dict[str, bool]:
     files = [f.strip() for f in files if f.strip()]
     ret = {
         "python": any(not _py_irrelevant(f) for f in files),
-        "caprover": any(f.startswith(_CAPROVER) or f in _ROOT_NPM for f in files),
+        "caprover": any(f.startswith(_CAPROVER) or f in _CAPROVER_FILES for f in files),
         "backport": any(f.startswith(_BACKPORT) or f == _OVERLAY for f in files),
         "docker_meta": any(f.startswith(_DOCKER_META) for f in files),
         "frontend": any(f.startswith(_FRONTEND) or f in _ROOT_NPM or f in _JS_LINT or f == ".npmrc" for f in files),

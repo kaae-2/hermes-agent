@@ -82,7 +82,7 @@ CASES = {
     "uv.lock → python": (["uv.lock"], _lanes(python=True, uv_lock=True)),
     "ts package → frontend": (["apps/desktop/src/app.tsx"], _lanes(frontend=True)),
     "JS test workspace": (["tests-js/example.test.ts"], _lanes(frontend=True)),
-    "npm install policy": ([".npmrc"], _lanes(python=True, frontend=True, ci_review=True)),
+    "npm install policy": ([".npmrc"], _lanes(caprover=True, frontend=True, ci_review=True)),
     "ui-tui → frontend": (["ui-tui/src/entry.ts"], _lanes(frontend=True)),
     # Lockfile bump shifts every TS package's tree, but not the Python suite.
     "root lockfile → frontend, not python": (["package-lock.json"], _lanes(frontend=True, caprover=True, npm_lock=True)),
@@ -266,3 +266,11 @@ def test_candidate_dispatch_only_runs_the_requested_probe(ci_jobs, tmp_path):
     subprocess.run(["bash", "-e", "-c", classifier["run"]], cwd=_PATH.parents[2], env=env | {"CANDIDATE": ""}, check=True)
     emitted = dict(line.split("=", 1) for line in output.read_text().splitlines())
     assert all(emitted[lane] == str(value).lower() for lane, value in classify([]).items())
+
+def test_pnpm_recipe_inputs_select_the_existing_dashboard_lane():
+    from deploy.package import PNPM_INPUTS
+
+    for name in PNPM_INPUTS:
+        lanes = classify([name])
+        assert lanes["caprover"], name
+        assert not lanes["python"], name

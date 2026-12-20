@@ -90,9 +90,8 @@ alone and never deploys.
    `git diff <commit> -- web apps/shared package.json package-lock.json pnpm-lock.yaml`.
    For pnpm also check
    `git diff <commit> -- .npmrc pnpm-workspace.yaml pm/lock.json scripts/build/web.mjs scripts/build/frontend-common.mjs scripts/build/freshness.mjs`.
-   The applicable diffs must be empty. When switching to pnpm, add the new
-   root files and build scripts to the CapRover CI path filter so future
-   changes to those files alone trigger verification.
+   The applicable diffs must be empty. The existing CapRover CI filter covers
+   both sets of inputs, including the pnpm builder scripts.
    Keep the pin local with `git fetch --no-tags --depth=1 origin <commit>`
    if working in a shallow clone.
 2. Set `dashboard.upstream` to the full reviewed commit and
