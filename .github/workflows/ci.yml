@@ -38,6 +38,7 @@ jobs:
       backport: ${{ steps.classify.outputs.backport }}
       python: ${{ steps.classify.outputs.python }}
       test_matrix: ${{ steps.slices.outputs.matrix }}
+      slice_count: ${{ steps.slices.outputs.count }}
       frontend: ${{ steps.classify.outputs.frontend }}
       site: ${{ steps.classify.outputs.site }}
       scan: ${{ steps.classify.outputs.scan }}
@@ -108,7 +109,9 @@ jobs:
         id: slices
         run: |
           matrix=$(python3 scripts/run_tests_parallel.py --generate-slices 6)
+          count=$(jq -er '.slice | length | select(. > 0)' <<< "$matrix")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
 
   # ─────────────────────────────────────────────────────────────────────
   # Lane-gated sub-workflows. Each runs in parallel after detect finishes.
@@ -323,7 +326,36 @@ jobs:
     steps:
       - name: Evaluate job results
         env:
-          NEEDS: ${{ toJSON(needs) }}
+          # The full needs object includes the file matrix and exceeds Linux's
+          # single-variable limit on this repository. Only pass the results.
+          RESULTS: ${{ toJSON(needs.*.result) }}
+          DETECT: ${{ needs.detect.result }}
         run: |
-          jq -r 'to_entries[] | "- \(.key) — \(.value.result)"' <<< "$NEEDS" >> "$GITHUB_STEP_SUMMARY"
-          jq -e '.detect.result == "success" and all(.[].result; . == "success" or . == "skipped")' <<< "$NEEDS"
+          jq -r 'group_by(.)[] | "- \(.[0]) — \(length)"' <<< "$RESULTS" >> "$GITHUB_STEP_SUMMARY"
+          jq -e 'env.DETECT == "success" and length > 0 and all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
+
+      # Reuse the aggregate runner. Never replace a complete cache with a partial upload.
+      - name: Download slice timings
+        id: timings
+        if: github.ref == 'refs/heads/main' && needs.tests.result == 'success'
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: test-durations-slice-*
+          path: durations
+      - name: Merge timings
+        id: merge
+        if: steps.timings.outcome == 'success'
+        continue-on-error: true
+        env:
+          SLICES: ${{ needs.detect.outputs.slice_count }}
+        run: |
+          jq -es 'select(length == (env.SLICES|tonumber) and all(.[]; type == "object")) | add' \
+            durations/*/test_durations.json > test_durations.json
+      - name: Cache balanced test timings
+        if: steps.merge.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: test_durations.json
+          key: test-durations-${{ github.run_id }}-${{ github.run_attempt }}

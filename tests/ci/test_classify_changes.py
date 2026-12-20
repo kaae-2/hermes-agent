@@ -219,10 +219,10 @@ def test_required_gate_checks_every_lane_and_rejects_cancelled_jobs(tmp_path, ci
     assert set(gate["needs"]) == ci_jobs.keys() - {"all-checks-pass"}
 
     for result in ("success", "skipped", "failure", "cancelled", "unknown"):
-        needs = {"detect": {"result": "success"}, "tests": {"result": result}}
+        results = ["success", result]
         proc = subprocess.run(
             ["bash", "-eo", "pipefail", "-c", gate["steps"][0]["run"]],
-            env={**os.environ, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "NEEDS": json.dumps(needs)},
+            env={**os.environ, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "RESULTS": json.dumps(results), "DETECT": "success"},
         )
         assert (proc.returncode == 0) == (result in ("success", "skipped"))
 
@@ -287,8 +287,22 @@ def test_detector_passes_each_test_file_to_exactly_one_slice(ci_jobs, tmp_path):
     assert "needs.detect.outputs.test_matrix" in ci_jobs["tests"]["with"]["test_matrix"]
     subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True,
                    env={**os.environ, "GITHUB_OUTPUT": str(output), "HERMES_TEST_PATHS": "tests/ci"})
-    key, payload = output.read_text().strip().split("=", 1)
-    assert key == "matrix"
-    slices = json.loads(payload)["slice"]
+    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    slices = json.loads(values["matrix"])["slice"]
+    assert len(slices) == int(values["count"])
     paths = [path for group in slices for path in group["files"].split(":") if path]
     assert sorted(paths) == sorted(p.relative_to(root).as_posix() for p in (root / "tests/ci").glob("test_*.py"))
+
+
+@pytest.mark.skipif(not all(map(shutil.which, ("bash", "jq"))), reason="Linux timing merge")
+def test_timing_cache_rejects_partial_uploads(ci_jobs, tmp_path):
+    steps = ci_jobs["all-checks-pass"]["steps"]
+    merge = next(s for s in steps if s.get("id") == "merge")
+    for n in (1, 2):
+        folder = tmp_path / "durations" / str(n)
+        folder.mkdir(parents=True)
+        (folder / "test_durations.json").write_text(json.dumps({f"test_{n}.py": n}))
+        proc = subprocess.run(["bash", "-e", "-c", merge["run"]], cwd=tmp_path,
+                              env={**os.environ, "SLICES": "2"})
+        assert (proc.returncode == 0) == (n == 2)
+    assert json.loads((tmp_path / "test_durations.json").read_text()) == {"test_1.py": 1, "test_2.py": 2}
