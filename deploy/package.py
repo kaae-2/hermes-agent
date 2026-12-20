@@ -108,6 +108,9 @@ def _archive_context(
             allowed = path.suffix in SUFFIXES and not any(
                 p.startswith(".") for p in path.parts
             )
+            # Keep the license with the bundled JetBrains Mono web fonts.
+            if entry.name == "web/public/fonts-terminal/JetBrainsMono-OFL.txt":
+                allowed = True
             if pnpm and (entry.name in PNPM_INPUTS or entry.name in NPMRC):
                 allowed = True
             if (
