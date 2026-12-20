@@ -34,6 +34,7 @@ FILES = {
 } | {
     "deploy/package.py": "deploy/dashboard.py",
     "deploy/thin/package.py": "deploy/package.py",
+    "deploy/thin/upgrade.py": "deploy/upgrade.py",
     "deploy/thin/gitignore": ".gitignore",
     "docs/deployment/thin.md": "README.md",
     f"{ALERTS}/rk1_alert_guard.py": f"{ALERTS}/alert_guard.py",

@@ -56,7 +56,77 @@ and reverse application. Full mode runs the offline behavior tests against
 the clean public base. The patch is separate from the image. Compact notices
 can still leave details in agent history and logs.
 
-## Review upgrades
+## Qualify a stable dashboard release
+
+Run these commands in a clean exported checkout. Nothing runs on a timer.
+`check` asks the public GitHub releases API for the latest published
+stable release of NousResearch/hermes-agent. It accepts a
+`vMAJOR.MINOR.PATCH` tag, rejects redirects, drafts and prereleases, and
+resolves the tag against the fixed upstream Git repository. It ignores
+local tags, download URLs and branch names in the release metadata.
+
+```sh
+python3 deploy/upgrade.py check
+# Run the full candidate build and smoke test for the latest stable release.
+python3 deploy/upgrade.py qualify ../candidate
+```
+
+Each command discovers the release independently. To build exactly what
+you reviewed, pass `--candidate` with the full commit SHA from `check`.
+Both commands also accept an explicit stable tag, for example
+`python3 deploy/upgrade.py check --candidate v0.23.6`. Explicit candidates
+skip the GitHub API. A matching upstream SHA exits successfully without
+building or creating a stage. A different SHA can be older than your pin.
+Review the direction of the change before promotion.
+
+Qualification runs upstream build scripts in Docker. Use a trusted build
+host and a new stage directory outside the checkout. The command resolves
+the candidate once, runs `deploy/verify.sh --candidate` with the full SHA
+and records the successful build and smoke check in
+`../candidate/qualification.json`. It writes the proposed pins to
+`../candidate/overlay.json` and leaves the checkout unchanged. Keep this
+local stage under your control. Its records are unsigned.
+
+## Promote or roll back explicitly
+
+```sh
+cat ../candidate/qualification.json
+git diff --no-index deploy/overlay.json ../candidate/overlay.json
+# A diff exits with status 1 when the files differ. Review it before proceeding.
+python3 deploy/upgrade.py promote ../candidate
+git diff -- deploy/overlay.json
+sha256sum ../candidate/verified.tar
+bash backports/readable-alerts-v017/verify.sh public
+```
+
+Promotion requires the same clean deployment commit and a matching
+qualification. It checks the tag again when one was used. It runs the
+ordinary pinned build and isolated smoke test in a disposable copy with
+the proposed overlay. The resolved commit, smoke result, candidate digest,
+both pinned checksum reports and actual tar bytes must agree. Failure
+leaves the checkout pins untouched. Use a fresh stage after a partial
+write or a change to the deployment commit.
+
+Success creates `verified.tar` and `rollback.json` in the stage and replaces
+only the local overlay. The two dashboard pins change together. The
+runtime image and alerts pins stay fixed. Review the separate alerts check
+and commit the overlay yourself. These commands never stage Git changes,
+commit, push or deploy.
+
+To undo the local promotion before or after committing it, keep the stage
+and the original deployment commit available and run
+
+```sh
+python3 deploy/upgrade.py rollback ../candidate
+git diff -- deploy/overlay.json
+```
+
+Rollback works offline. It restores the exact previous overlay from Git
+only if the current file still matches this promotion and the overlay has
+no staged edits. Commit the restoration if the promotion was committed.
+For a running service, follow the package and data recovery steps below.
+
+## Probe other revisions manually
 
 ```sh
 # Baseline. Substitute a release tag or full candidate SHA for the first probe.
