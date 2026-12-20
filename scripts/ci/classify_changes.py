@@ -7,7 +7,7 @@ exposes them to the downstream checks.
 
 Lanes:
 
-* ``python``      — pytest / ruff / ty / footguns.
+* ``python``      — pytest / ruff / footguns.
 * ``docker_meta`` — Dockerfiles etc.
 * ``frontend``    — TS typecheck matrix + desktop build.
 * ``site``        — Docusaurus + generated skill docs.
