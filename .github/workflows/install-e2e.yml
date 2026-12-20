@@ -1,45 +1,20 @@
 name: Install & Update E2E
 
-# Can a user on a released version get to this commit?
-#
-# For each release we sample, a leg installs that release through the real
-# `curl | install.sh` one-liner (uv, a managed Python, Node, the venv) inside
-# scripts/dev-sandbox.sh, then applies one update route and requires the
-# checkout to land on this commit with a working `hermes`.
-#
-# The starting versions are chosen at runtime from the repo's release tags
-# (scripts/sandbox/pick-release-tags.sh): newest, oldest, and a spread between.
-# A hardcoded list would stop covering the newest release the day after it
-# ships, and would pin an "oldest" that nobody still runs.
-#
-# Triggers:
-#   * when a release tag is created -- the moment the set of versions users can
-#     update FROM changes, and the moment a broken updater would strand them;
-#   * manually, where you can pick the route and how many releases to sample.
-#
-# Deliberately NOT on pull_request: a leg takes ~11 minutes of real toolchain
-# installation, and the matrix multiplies that. Updating is release-shaped work,
-# so it is gated on release tags and manual dispatch.
-
+# The fork has no release tags. Test upgrades from the reviewed upstream pin
+# or an explicit upstream revision, using a fresh sandbox for each route.
 on:
   workflow_dispatch:
     inputs:
       route:
-        description: 'Which update route to exercise.'
-        required: false
+        description: Upgrade route
+        required: true
         type: choice
         default: both
         options: [both, update, installer]
-      tag-count:
-        description: 'How many release tags to sample (newest, oldest, and a spread between).'
-        required: false
+      install-ref:
+        description: Upstream release tag or full commit SHA (defaults to the dashboard pin)
         type: string
-        default: '5'
-  push:
-    tags:
-      # Release tags only: the repo also carries backup/* and one-off tags.
-      - 'v[0-9][0-9][0-9][0-9].[0-9]+.[0-9]+'
-      - 'v[0-9][0-9][0-9][0-9].[0-9]+.[0-9]+.[0-9]+'
+        required: false
 
 permissions:
   contents: read
@@ -49,59 +24,49 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Which released versions do we test updating FROM? Resolved once and shared
-  # by both route matrices, so the two routes cover the same set.
-  pick-releases:
-    name: Pick release tags
+  e2e:
+    name: Test ${{ matrix.route }} upgrade
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      tags: ${{ steps.pick.outputs.tags }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        route: ${{ fromJSON(inputs.route == 'both' && '["update","installer"]' || inputs.route == 'update' && '["update"]' || '["installer"]') }}
     steps:
-      # This job only reads tag names and runs one script, so take the cheap
-      # checkout: no blobs (filter), no other files (sparse), but DO fetch tags
-      # -- they are the whole input, and the default shallow checkout has none.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          filter: blob:none
-          fetch-tags: true
-          sparse-checkout: scripts/sandbox/pick-release-tags.sh
-          sparse-checkout-cone-mode: false
-      - id: pick
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select starting revision
+        id: start
         env:
-          TAG_COUNT: ${{ inputs.tag-count || 5 }}
+          REF: ${{ inputs.install-ref }}
         run: |
-          set -euo pipefail
-          tags="$(scripts/sandbox/pick-release-tags.sh --count "$TAG_COUNT")"
-          echo "Testing updates from: $tags"
-          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          if [[ -z "$REF" ]]; then REF=$(jq -er .dashboard.upstream deploy/overlay.json); fi
+          [[ "$REF" =~ ^([0-9a-f]{40}|v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?)$ ]] || exit 1
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
 
-  # `hermes update` -- the route most users take.
-  update:
-    if: github.event_name != 'workflow_dispatch' || inputs.route != 'installer'
-    needs: pick-releases
-    strategy:
-      # One release breaking is worth knowing about even if another already
-      # failed, so let every leg report.
-      fail-fast: false
-      matrix:
-        install-ref: ${{ fromJSON(needs.pick-releases.outputs.tags) }}
-    uses: ./.github/workflows/install-e2e-run.yml
-    with:
-      route: update
-      install-ref: ${{ matrix.install-ref }}
+      - name: Prepare the unprivileged sandbox on the disposable runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap slirp4netns uidmap util-linux
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
 
-  # Re-running the curl one-liner over an existing checkout: autostash + pull
-  # rather than the updater's own git handling.
-  installer:
-    if: github.event_name != 'workflow_dispatch' || inputs.route != 'update'
-    needs: pick-releases
-    strategy:
-      fail-fast: false
-      max-parallel: 3
-      matrix:
-        install-ref: ${{ fromJSON(needs.pick-releases.outputs.tags) }}
-    uses: ./.github/workflows/install-e2e-run.yml
-    with:
-      route: installer
-      install-ref: ${{ matrix.install-ref }}
+      - name: Test installation and upgrade
+        env:
+          ROUTE: ${{ matrix.route }}
+          REF: ${{ steps.start.outputs.ref }}
+          HERMES_E2E_LOG_DIR: ${{ runner.temp }}/e2e-logs
+        run: tests/install/install-update-e2e.sh --route "$ROUTE" --install-ref "$REF"
+
+      - name: Upload installer logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: install-e2e-${{ matrix.route }}-${{ github.sha }}
+          path: ${{ runner.temp }}/e2e-logs
+          retention-days: 14
+          if-no-files-found: ignore

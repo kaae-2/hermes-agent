@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import tarfile
@@ -209,3 +210,24 @@ def test_candidate_rejects_revision_expressions_and_output(lab):
     assert result.returncode != 0 and "tag or full commit SHA" in result.stderr
     assert probe(lab, "v2", "release.tar").returncode == 2
     assert not (lab / "release.tar").exists()
+
+
+@pytest.mark.skipif(not all(map(shutil.which, ("bash", "jq"))), reason="Linux installer workflow")
+def test_installer_dispatch_works_without_fork_tags(tmp_path):
+    import yaml
+
+    root = ROOT
+    job = yaml.safe_load((root / ".github/workflows/install-e2e.yml").read_text())["jobs"]["e2e"]
+    step = next(s for s in job["steps"] if s.get("id") == "start")
+    pin = json.loads((root / "deploy/overlay.json").read_bytes())["dashboard"]["upstream"]
+    output = tmp_path / "outputs"
+    for ref, expected in [("", pin), ("a" * 40, "a" * 40), ("v1.0.8", "v1.0.8"),
+                          ("v2026.1.1.2", "v2026.1.1.2"), ("-x", None), ("v1.0.8\nref=other", None)]:
+        output.unlink(missing_ok=True)
+        result = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root,
+                                env=dict(os.environ, REF=ref, GITHUB_OUTPUT=str(output)))
+        assert (result.returncode == 0) == bool(expected)
+        if expected:
+            assert output.read_text() == f"ref={expected}\n"
+        else:
+            assert not output.exists()
