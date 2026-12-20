@@ -20,8 +20,7 @@ web tasks.
   `tasks/hard.json` (6 tasks: full-category multi-page crawls, five-star
   rating aggregation, JS/delayed render, login chain, cross-category
   compare).
-- **Resume-safe.** Completed cells in `results/*.jsonl` are skipped on rerun
-  (same pattern as `scripts/toolperf_abeval`).
+- **Resume-safe.** Completed cells in `results/*.jsonl` are skipped on rerun.
 - **Backend matrix.** `orchestrate.py` drives a local headless-Chrome CDP;
   `orchestrate_cloud.py --backend nous-cloud|browserbase` provisions a real
   cloud browser per cell through the same provider plumbing the product uses.
