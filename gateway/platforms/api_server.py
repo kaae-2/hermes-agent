@@ -127,7 +127,7 @@ def _hermes_version() -> str:
     """Return the canonical Hermes Agent version string.
 
     ``hermes_cli.__version__`` is the runtime source of truth used by the CLI,
-    dashboard, portal tags, and release script. Prefer it over installed
+    dashboard, and portal tags. Prefer it over installed
     distribution metadata because editable/source checkouts can retain stale
     ``hermes_agent-*.dist-info`` after a source update until the environment is
     reinstalled. Never raises — a version probe must not be able to break the

@@ -14652,11 +14652,9 @@ ipcMain.handle('hermes:updates:branch:set', async (_event, name) => {
   return { branch }
 })
 
-// Resolve the canonical Hermes version (the one `release.py` bumps in
-// hermes_cli/__init__.py + pyproject.toml) so the desktop About panel shows the
-// real Hermes version instead of the Electron app's own package.json version,
-// which historically drifted (stuck at 0.0.2). Falls back to app.getVersion()
-// when the source tree can't be read (e.g. a packaged build without the repo).
+// Read the About panel's Hermes version from hermes_cli/__init__.py.
+// The Electron package version historically lagged behind at 0.0.2.
+// Fall back to app.getVersion() when the source tree is unavailable.
 function resolveHermesVersion() {
   try {
     const root = resolveUpdateRoot()

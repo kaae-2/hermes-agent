@@ -1,10 +1,7 @@
 # Contributor email → GitHub login mappings
 
-This directory replaces appending entries to `AUTHOR_MAP` in
-`scripts/release.py`. The old dict caused constant merge conflicts when
-several salvage PRs landed at once — every PR edited the same lines of the
-same file. Here, **each mapping is its own file**, and file additions never
-conflict.
+Each new mapping has its own file so concurrent salvage PRs can add credits
+without editing the same dictionary.
 
 ## Adding a mapping
 
@@ -29,10 +26,10 @@ janedoe
 
 ## Rules
 
-- Do NOT add new entries to `AUTHOR_MAP` in `scripts/release.py`. That dict
-  is frozen legacy data; the release tooling merges it with this directory
-  (directory entries win on duplicates).
-- GitHub noreply emails (`<id>+<login>@users.noreply.github.com` and
-  `<login>@users.noreply.github.com`) auto-resolve — no file needed.
-- The `Contributor Attribution Check` CI job fails a PR whose commits carry
-  an unmapped email; the failure message prints the exact command to run.
+- Keep `LEGACY_AUTHOR_MAP` in `scripts/release.py` frozen. The module merges
+  those historical credits with this directory locally. Directory entries
+  take precedence in `AUTHOR_MAP`.
+- The PR history check recognizes `<id>+<login>@users.noreply.github.com`
+  automatically. Bare `<login>@users.noreply.github.com` addresses need a mapping.
+- Run `python3 scripts/audit_pr_attribution.py` to check your branch locally.
+  It prints the commands to add missing mappings.
