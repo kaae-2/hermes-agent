@@ -1,4 +1,4 @@
-name: Supply Chain Audit
+name: PR history and supply chain
 
 # Narrow, high-signal scanner. Only fires on critical indicators of supply
 # chain attacks (e.g. the litellm-style payloads). Low-signal heuristics
@@ -11,13 +11,19 @@ name: Supply Chain Audit
 #
 # Path-gating is handled centrally by the ``ci.yml`` orchestrator's
 # ``detect`` job. The orchestrator passes ``scan`` / ``deps`` booleans as
-# inputs; this workflow's jobs gate on those inputs instead of re-computing
+# inputs; individual steps gate on those inputs instead of re-computing
 # the diff. The separate review gate in ci.yml checks the live
 # label for all critical findings, including install hooks.
 
 on:
   workflow_call:
     inputs:
+      npm_lock:
+        type: boolean
+        required: true
+      check_contributors:
+        type: boolean
+        required: true
       scan:
         description: Whether supply-chain-relevant files changed.
         type: boolean
@@ -36,10 +42,12 @@ permissions:
 
 jobs:
   scan:
-    name: Scan PR for critical supply chain risks
-    if: inputs.scan || inputs.deps
+    name: History, dependency changes and critical risks
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     outputs:
       critical_findings: ${{ steps.scan.outputs.found }}
     steps:
@@ -49,22 +57,21 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # Run the scans before executing any checked-out Python scripts. Each
+      # independent check must still run after failures in the other checks.
       - name: Scan diff for critical patterns
         id: scan
         if: inputs.scan
         run: |
           set -euo pipefail
 
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
-
           # Added lines only, excluding lockfiles.
           # Three-point diff (base...head) diffs from the merge base to HEAD,
           # so only changes introduced by this PR are included — not changes
           # that landed on main after the PR branched off.
-          DIFF=$(git diff "$BASE"..."$HEAD" -- . ':!uv.lock' ':!*.lock' ':!package-lock.json' ':!yarn.lock')
+          DIFF=$(git diff "$BASE"..."$HEAD_SHA" -- . ':!uv.lock' ':!*.lock' ':!package-lock.json' ':!yarn.lock')
 
-          CHANGED=$(git diff --diff-filter=d --name-only "$BASE"..."$HEAD")
+          CHANGED=$(git diff --diff-filter=d --name-only "$BASE"..."$HEAD_SHA")
           FINDINGS=()
 
           # --- .pth files (auto-execute on Python startup) ---
@@ -111,11 +118,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
-
           # Only check added lines in pyproject.toml
-          PATCH=$(git diff "$BASE"..."$HEAD" -- pyproject.toml)
+          PATCH=$(git diff "$BASE"..."$HEAD_SHA" -- pyproject.toml)
           ADDED=$(echo "$PATCH" | grep '^+' | grep -v '^+++' || true)
 
           if [ -z "$ADDED" ]; then
@@ -132,3 +136,26 @@ jobs:
             printf '%s\n' "$UNBOUNDED" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
+      - name: Reject unrelated histories
+        if: "!cancelled()"
+        run: |
+          # The synthetic PR merge has main as a parent even when the head
+          # has unrelated history. Check the actual branch tip instead.
+          if ! git merge-base origin/main "$HEAD_SHA"; then
+            echo "::error::This PR has no common ancestor with main. Reapply the changes on a branch based on main."
+            exit 1
+          fi
+
+      - name: Check contributor mappings
+        if: "!cancelled() && inputs.check_contributors"
+        run: python3 scripts/audit_pr_attribution.py
+
+      # Reuse the full history checkout. Compare the PR itself, excluding
+      # changes on the target branch since the PR was opened.
+      - name: Summarize npm dependency changes
+        if: "!cancelled() && inputs.npm_lock"
+        run: |
+          merge_base=$(git merge-base "$BASE" "$HEAD_SHA")
+          python3 scripts/ci/lockfile_diff.py --base "$merge_base" --head "$HEAD_SHA" \
+            --output "$GITHUB_STEP_SUMMARY"

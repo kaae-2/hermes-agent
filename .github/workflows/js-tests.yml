@@ -2,19 +2,22 @@ name: JS Tests
 
 on:
   workflow_call:
+    inputs:
+      js_matrix:
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 jobs:
   check:
-    name: Workspace checks (group ${{ matrix.group }})
+    name: Workspace checks (group ${{ matrix.group.index }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        group: [1, 2, 3, 4]
+      matrix: ${{ fromJSON(inputs.js_matrix) }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -48,24 +51,13 @@ jobs:
           command: npm ci
       - name: Run workspace checks
         env:
-          GROUP_INDEX: ${{ strategy.job-index }}
-          GROUP_COUNT: ${{ strategy.job-total }}
+          CHECKS: ${{ toJSON(matrix.group.checks) }}
         run: |
           node <<'NODE'
-          const {execFileSync, spawnSync} = require("node:child_process");
-          // Discover all workspaces, including links missing from a partial install.
-          const packages = JSON.parse(execFileSync("npm", ["query", ".workspace", "--package-lock-only"]));
-          const checks = [];
-          for (const {location, scripts = {}} of packages) {
-            const split = Object.keys(scripts).filter(key => /^check:.+/.test(key));
-            if (!split.length && scripts.check) split.push("check");
-            for (const script of split) checks.push([location, script]);
-          }
-          checks.sort();
-          if (!checks.length) throw Error("No workspace checks found");
-          // Deterministic round-robin keeps adjacent desktop UI shards on separate runners.
-          for (const [i, [workspace, script]] of checks.entries()) {
-            if (i % Number(process.env.GROUP_COUNT) !== Number(process.env.GROUP_INDEX)) continue;
+          const {spawnSync} = require("node:child_process");
+          const checks = JSON.parse(process.env.CHECKS);
+          if (!checks.length) throw Error("Empty workspace group");
+          for (const [workspace, script] of checks) {
             console.log("::group::%s / %s", workspace, script);
             const result = spawnSync("npm", ["run", "--prefix", workspace, script], {stdio: "inherit"});
             console.log("::endgroup::");

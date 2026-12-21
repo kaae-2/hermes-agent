@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Classify a push or PR's changed files into CI work lanes.
 
-Reads newline-separated changed paths on stdin and writes ``key=value``
+Reads newline-separated changed paths (or a GitHub comparison with --compare)
+on stdin and writes ``key=value``
 booleans (one per lane) to ``$GITHUB_OUTPUT`` and stdout. The detect job in ci.yml
 exposes them to the downstream checks.
 
@@ -26,7 +27,8 @@ Lanes:
 Contract — *fail open, never closed*. We may run a lane we didn't need, but
 must never skip one a change could break:
 
-* An empty diff, or any ``.github/`` change, runs everything.
+* Empty diffs and ``.github/`` changes run everything, except verified edits
+  confined to non-executable issue and PR templates.
 * ``python`` is a denylist: skipped only when *every* file is provably prose
   or a frontend-only package; an unrecognized path keeps it on.
 * ``skills/`` (incl. ``SKILL.md``) is python-relevant — the skill-doc tests
@@ -37,6 +39,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import sys
 
 _FRONTEND = ("ui-tui/", "web/", "apps/", "tests-js/")  # TS typecheck-matrix packages
@@ -61,6 +65,13 @@ _CI_REVIEW_FILES = {
     ".npmrc",
 }
 _CI_REVIEW_PATHS = (".github/workflows/", ".github/actions/")
+_TEMPLATES = {
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
+    ".github/ISSUE_TEMPLATE/config.yml",
+    ".github/ISSUE_TEMPLATE/feature_request.yml",
+    ".github/ISSUE_TEMPLATE/setup_help.yml",
+    ".github/PULL_REQUEST_TEMPLATE.md",
+}
 
 # Supply-chain scan: files that can execute code at install/import time.
 _SCAN_EXTS = (".py", ".pth")
@@ -115,7 +126,7 @@ def ci_review_files(files: list[str]) -> list[str]:
     return sorted({f.strip() for f in files if f.strip() and _is_ci_review(f.strip())})
 
 
-def classify(files: list[str]) -> dict[str, bool]:
+def classify(files: list[str], *, regular_edits: bool = False) -> dict[str, bool]:
     """Map changed paths to ``{lane: should_run}``."""
     files = [f.strip() for f in files if f.strip()]
     ret = {
@@ -133,6 +144,8 @@ def classify(files: list[str]) -> dict[str, bool]:
         "mcp_catalog": any(_is_mcp_catalog(f) for f in files),
         "ci_review": any(_is_ci_review(f) for f in files),
     }
+    if files and regular_edits and _TEMPLATES.issuperset(files):
+        return dict.fromkeys(ret, False)
     if not files or any(f.startswith(".github/") for f in files):
         for lane in ret:
             if lane != "mcp_catalog":
@@ -140,10 +153,67 @@ def classify(files: list[str]) -> dict[str, bool]:
     return ret
 
 
+def _local_diff(start: str, head: str) -> tuple[list[str], bool]:
+    # Fetch only the two immutable trees. The checkout is shallow and HEAD
+    # on pull requests is a synthetic merge, so neither HEAD^ nor a local
+    # merge-base is reliable. Disabling rename detection keeps both paths.
+    subprocess.run(
+        ["git", "fetch", "--no-tags", "--no-recurse-submodules", "--depth=1",
+         "--filter=blob:none", "origin", start, head],
+        check=True, timeout=90,
+    )
+    raw = subprocess.check_output(
+        ["git", "diff", "--raw", "--no-renames", "-z", start, head, "--"],
+        timeout=30,
+    )
+    records = raw.decode("utf-8").split("\0")
+    if records.pop() or len(records) % 2:
+        raise ValueError("incomplete git diff")
+    regular_edits = all(header.startswith(":100644 100644 ") for header in records[::2])
+    return records[1::2], regular_edits
+
+
+def _comparison() -> tuple[list[str], bool]:
+    data = json.load(sys.stdin)
+    base, head = os.environ["BASE_SHA"], os.environ["HEAD_SHA"]
+    start = data["merge_base_commit"]["sha"]
+    if not all(re.fullmatch(r"[0-9a-f]{40}", sha) and sha != "0" * 40 for sha in (base, head, start)):
+        raise ValueError("invalid comparison revision")
+    if data["base_commit"]["sha"] != base or (os.environ["EVENT_NAME"] == "push" and start != base):
+        raise ValueError("unexpected comparison base")
+    entries = data["files"]
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("missing comparison files")
+    # GitHub caps the first page at 300 files. Never classify that prefix.
+    if len(entries) >= 300 or (os.getenv("PR_FILES") and len(entries) != int(os.environ["PR_FILES"])):
+        return _local_diff(start, head)
+    paths = []
+    for entry in entries:
+        if entry["status"] not in {"added", "removed", "modified", "renamed", "copied", "changed"}:
+            raise ValueError("unknown file status")
+        paths.append(entry["filename"])
+        if entry["status"] == "renamed" or "previous_filename" in entry:
+            paths.append(entry["previous_filename"])
+    # The API doesn't report file modes. Verify both sides of template edits
+    # so executable bits, symlinks, gitlinks, additions and removals stay gated.
+    if _TEMPLATES.issuperset(paths):
+        return _local_diff(start, head)
+    return paths, False
+
 
 def main() -> int:
-    files = sys.stdin.read().splitlines()
-    lanes = classify(files)
+    regular_edits = False
+    if sys.argv[1:] == ["--compare"]:
+        try:
+            files, regular_edits = _comparison()
+            if any(not isinstance(p, str) or not p or p.strip() != p or not p.isprintable() for p in files):
+                raise ValueError("ambiguous path")
+        except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+            print("No reliable comparison, running full validation", file=sys.stderr)
+            files = []
+    else:
+        files = sys.stdin.read().splitlines()
+    lanes = classify(files, regular_edits=regular_edits)
     out = "\n".join([
         *(f"{key}={str(value).lower()}" for key, value in lanes.items()),
         f"ci_review_files={json.dumps(ci_review_files(files))}",

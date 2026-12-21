@@ -40,6 +40,7 @@ jobs:
       test_matrix: ${{ steps.slices.outputs.matrix }}
       slice_count: ${{ steps.slices.outputs.count }}
       frontend: ${{ steps.classify.outputs.frontend }}
+      js_matrix: ${{ steps.workspaces.outputs.matrix }}
       site: ${{ steps.classify.outputs.site }}
       scan: ${{ steps.classify.outputs.scan }}
       deps: ${{ steps.classify.outputs.deps }}
@@ -72,6 +73,7 @@ jobs:
           CANDIDATE: ${{ inputs.dashboard_candidate }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.after }}
+          PR_FILES: ${{ github.event.pull_request.changed_files }}
           FORCED: ${{ github.event.forced }}
         run: |
           set -euo pipefail
@@ -79,23 +81,18 @@ jobs:
             echo "caprover=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          changed=""
-          if [[ "$EVENT_NAME" == pull_request || ( "$EVENT_NAME" == push && "$FORCED" != true && "$BASE_SHA" != 0000000000000000000000000000000000000000 ) ]]; then
-            # The compare API returns files only on page one, capped at 300.
-            # Include both sides of renames. Never trust a partial or malformed diff.
+          if [[ "$EVENT_NAME" == pull_request || ( "$EVENT_NAME" == push && "$FORCED" == false && "$BASE_SHA" != 0000000000000000000000000000000000000000 ) ]]; then
+            # Only page one has files. The classifier checks capped results locally.
             for attempt in 1 2 3; do
-              if changed=$(gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA" |
-                  jq -r '.files | if type == "array" and length < 300 then
-                    .[] | .filename, (.previous_filename // empty)
-                  else empty end'); then
-                break
+              if compare=$(gh api "repos/$REPO/compare/$BASE_SHA...$HEAD_SHA?per_page=1"); then
+                python3 scripts/ci/classify_changes.py --compare <<< "$compare"
+                exit 0
               fi
-              changed=""
               if [[ "$attempt" != 3 ]]; then sleep 5; fi
             done
           fi
-          if [[ -z "$changed" ]]; then echo "No reliable diff, running full validation"; fi
-          printf '%s\n' "$changed" | python3 scripts/ci/classify_changes.py
+          echo "No reliable diff, running full validation"
+          python3 scripts/ci/classify_changes.py </dev/null
 
       - name: Restore duration cache
         if: steps.classify.outputs.python == 'true'
@@ -112,6 +109,29 @@ jobs:
           count=$(jq -er '.slice | length | select(. > 0)' <<< "$matrix")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "count=$count" >> "$GITHUB_OUTPUT"
+
+      - name: Group workspace checks
+        if: steps.classify.outputs.frontend == 'true'
+        id: workspaces
+        run: |
+          node <<'NODE' >> "$GITHUB_OUTPUT"
+          const {execFileSync} = require("node:child_process");
+          // Discover all workspaces, including links missing from a partial install.
+          const packages = JSON.parse(execFileSync("npm", ["query", ".workspace", "--package-lock-only"]));
+          const checks = [];
+          for (const {location, scripts = {}} of packages) {
+            const split = Object.keys(scripts).filter(key => /^check:.+/.test(key));
+            if (!split.length && scripts.check) split.push("check");
+            for (const script of split) checks.push([location, script]);
+          }
+          checks.sort();
+          if (!checks.length) throw Error("No workspace checks found");
+          // Keep adjacent desktop UI shards on separate runners.
+          const group = Array.from({length: Math.min(4, checks.length)},
+            (_, i) => ({index: i + 1, checks: []}));
+          checks.forEach((check, i) => group[i % group.length].checks.push(check));
+          console.log("matrix=" + JSON.stringify({group}));
+          NODE
 
   # ─────────────────────────────────────────────────────────────────────
   # Lane-gated sub-workflows. Each runs in parallel after detect finishes.
@@ -202,6 +222,8 @@ jobs:
     needs: detect
     if: needs.detect.outputs.frontend == 'true'
     uses: ./.github/workflows/js-tests.yml
+    with:
+      js_matrix: ${{ needs.detect.outputs.js_matrix }}
 
   installer-tests:
     name: Installer tests
@@ -217,11 +239,13 @@ jobs:
     uses: ./.github/workflows/docs-site-checks.yml
 
   history-check:
-    name: Check PR history
+    name: Check PR history and supply chain
     needs: detect
     if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/history-check.yml
+    uses: ./.github/workflows/supply-chain-audit.yml
     with:
+      scan: ${{ needs.detect.outputs.scan == 'true' }}
+      deps: ${{ needs.detect.outputs.deps == 'true' }}
       check_contributors: ${{ needs.detect.outputs.python == 'true' }}
       npm_lock: ${{ needs.detect.outputs.npm_lock == 'true' }}
 
@@ -232,7 +256,7 @@ jobs:
     # PyPI, so on every PR it spent a network round-trip — and, on a registry
     # blip, a blocking red X — for diffs that cannot desync the lockfile
     # (docs, frontend, prose). Only pyproject.toml / uv.lock can. A
-    # `.github/` change still forces it on via the classifier's fail-open.
+    # CI configuration change still forces it on via the classifier.
     if: needs.detect.outputs.uv_lock == 'true'
     uses: ./.github/workflows/uv-lockfile-check.yml
 
@@ -242,23 +266,14 @@ jobs:
     if: needs.detect.outputs.docker_meta == 'true'
     uses: ./.github/workflows/docker-lint.yml
 
-  supply-chain:
-    name: Supply-chain scan
-    needs: detect
-    if: github.event_name == 'pull_request' && (needs.detect.outputs.scan == 'true' || needs.detect.outputs.deps == 'true')
-    uses: ./.github/workflows/supply-chain-audit.yml
-    with:
-      scan: ${{ needs.detect.outputs.scan == 'true' }}
-      deps: ${{ needs.detect.outputs.deps == 'true' }}
-
   review-labels:
     name: Review label gate
-    needs: [detect, supply-chain]
+    needs: [detect, history-check]
     if: >-
       always() && github.event_name == 'pull_request' &&
       (needs.detect.outputs.ci_review == 'true' ||
        needs.detect.outputs.mcp_catalog == 'true' ||
-       needs.supply-chain.outputs.critical_findings == 'true')
+       needs.history-check.outputs.critical_findings == 'true')
     runs-on: ubuntu-latest
     permissions:
       pull-requests: read
@@ -271,7 +286,7 @@ jobs:
           CI_REVIEW: ${{ needs.detect.outputs.ci_review }}
           CI_FILES: ${{ needs.detect.outputs.ci_review_files }}
           MCP_CATALOG: ${{ needs.detect.outputs.mcp_catalog }}
-          SUPPLY_CHAIN: ${{ needs.supply-chain.outputs.critical_findings }}
+          SUPPLY_CHAIN: ${{ needs.history-check.outputs.critical_findings }}
         run: |
           set -euo pipefail
           if [[ "$CI_REVIEW" == true ]]; then
@@ -316,7 +331,6 @@ jobs:
       - history-check
       - uv-lockfile
       - docker-lint
-      - supply-chain
       - review-labels
       - osv-scanner
     if: always() && !inputs.dashboard_candidate
