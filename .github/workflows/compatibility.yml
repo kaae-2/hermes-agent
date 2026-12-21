@@ -1,0 +1,488 @@
+name: Compatibility tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Run only the selected suite
+        type: choice
+        options: [python, native, javascript, desktop, installers, upgrade, docs, containers, dependencies]
+        required: true
+      route:
+        description: Upgrade route
+        type: choice
+        default: both
+        options: [both, update, installer]
+      install-ref:
+        description: Optional starting tag or full SHA for upgrade tests
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compatibility-${{ github.ref }}-${{ inputs.suite }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    if: inputs.suite == 'python'
+    name: Linux test suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      RG_VERSION: 15.1.0
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Check runner ripgrep
+        id: rg
+        run: |
+          if installed=$(rg --version 2>/dev/null); then
+            read -r name version _ <<< "$installed"
+            if [[ "$name" == ripgrep && "$version" == "$RG_VERSION" ]]; then
+              echo "installed=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Cache pinned ripgrep archive
+        if: steps.rg.outputs.installed != 'true'
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/rg.tar.gz
+          key: ripgrep-${{ env.RG_VERSION }}-x86_64-unknown-linux-musl
+
+      - name: Verify and install ripgrep
+        if: steps.rg.outputs.installed != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          archive=ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl
+          if [[ ! -f rg.tar.gz ]]; then
+            curl -sSfL --retry 3 --retry-delay 5 -o rg.tar.gz \
+              "https://github.com/BurntSushi/ripgrep/releases/download/${RG_VERSION}/${archive}.tar.gz"
+          fi
+          echo "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599  rg.tar.gz" | sha256sum -c -
+          tar -xzf rg.tar.gz "$archive/rg"
+          "$archive/rg" --version
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+
+      - uses: ./.github/actions/test-env
+        id: install
+
+      - name: Minimize uv cache
+        # Optimized for CI: prunes pre-built wheels that are cheap to
+        # re-download, keeping the persisted cache small and fast to restore.
+        run: uv cache prune --ci
+
+      - name: Lint and test
+        run: |
+          source .venv/bin/activate
+          uvx ruff check .
+          python scripts/check-windows-footguns.py --all
+          scripts/run_tests.sh
+          python -m pytest tests/e2e/ -v --tb=short
+
+  native:
+    if: inputs.suite == 'native'
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS-only tests
+            runner: macos-latest
+            marker: macos_only
+          - name: Windows-only tests
+            runner: windows-latest
+            marker: windows_only
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/test-env
+
+      - name: Minimize uv cache
+        run: uv cache prune --ci
+
+      - name: Run ${{ matrix.marker }} tests
+        shell: bash
+        run: |
+          list="$RUNNER_TEMP/selected-tests.txt"
+          uv run --no-sync python scripts/ci/list_os_marked_tests.py "${{ matrix.marker }}" > "$list"
+          test -s "$list"
+          # pytest reads one path per line. Its -m flag replaces the default exclusion.
+          uv run --no-sync python -m pytest "@$list" -m "${{ matrix.marker }} and not integration" -v --tb=short
+        env:
+          # Belt-and-suspenders with tests/conftest.py's env blanking: no
+          # test may reach a real provider API.
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+
+  javascript:
+    if: inputs.suite == 'javascript'
+    name: Workspace checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: grab npm 12
+        run: |
+          # No-op once the bundled npm is already 12.x — saves ~5-15s/job and
+          # keeps the installed major aligned with the npm12 cache-key tag.
+          npm --version | grep -q '^12\.' || npm i -g npm@12
+
+      - uses: ./.github/actions/retry
+        with:
+          command: npm ci
+      - run: npm run check --workspaces --if-present
+
+  desktop:
+    if: inputs.suite == 'desktop'
+    name: Playwright E2E (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      # ── System deps for Electron on headless Ubuntu ───────────────────
+      # Electron needs GTK, NSS,atk, etc. even under xvfb. Playwright's
+      # install-deps covers browsers; for Electron we install the apt
+      # packages directly.
+      - name: Install system dependencies for Electron
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            xvfb \
+            libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 \
+            xdg-utils libatspi2.0-0 libdrm2 libgbm1 libasound2t64
+
+      # ── Node ───────────────────────────────────────────────────────────
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: grab npm 12
+        run: |
+          npm i -g npm@12
+
+      # Full npm ci (not --ignore-scripts): electron's postinstall
+      # downloads the binary we launch, and node-pty's native build is
+      # needed for the terminal pane.
+      - uses: ./.github/actions/retry
+        with:
+          command: npm ci
+
+      # ── Python (for the hermes serve backend) ──────────────────────────
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
+        with:
+          # Pin the uv version: unpinned, setup-uv resolves "latest" by
+          # fetching a manifest from raw.githubusercontent.com on EVERY job —
+          # a transient fetch failure fails the whole job (2026-07-28 slice-5
+          # incident). Pinned, the binary downloads directly; no manifest hop.
+          version: '0.9.28'
+          enable-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Set up Python 3.11
+        uses: ./.github/actions/retry
+        with:
+          command: uv python install 3.11
+
+      - name: Install Python dependencies
+        uses: ./.github/actions/retry
+        with:
+          command: uv sync --locked --python 3.11 --extra all --extra dev
+
+      # Manual branch runs compare against the baseline generated on main.
+      - name: Restore visual baseline screenshots
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: apps/desktop/e2e/*-snapshots
+          key: visual-baselines-${{ github.ref_name }}
+          restore-keys: |
+            visual-baselines-main
+
+      # A fixed viewport keeps the Electron screenshot comparisons consistent.
+      - name: Run Playwright E2E tests
+        working-directory: apps/desktop
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_NAME" == main ]]; then
+            args+=(--update-snapshots)
+          fi
+          npm run build
+          xvfb-run -a --server-args="-screen 0 1280x1024x24" \
+            npx playwright test --reporter=list "${args[@]}"
+        env:
+          CI: 'true'
+          # Ensure no real API keys leak into the test env.
+          OPENROUTER_API_KEY: ''
+          OPENAI_API_KEY: ''
+          NOUS_API_KEY: ''
+
+      # ── Save updated baselines to cache (main only) ───────────────────
+      - name: Save updated baselines to cache
+        if: github.ref_name == 'main' && always()
+        uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: apps/desktop/e2e/*-snapshots
+          key: visual-baselines-main
+
+      # ── Upload Playwright report (HTML + traces) ──────────────────────
+      - name: Upload Playwright report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: playwright-report-${{ github.sha }}
+          path: apps/desktop/playwright-report
+          retention-days: 14
+          overwrite: true
+
+      # ── Upload test results (screenshots, traces, diffs) ───────────────
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: playwright-test-results-${{ github.sha }}
+          path: apps/desktop/test-results
+          retention-days: 14
+          overwrite: true
+
+      # ── Upload just the visual diffs (small, fast to review) ──────────
+      - name: Upload visual diffs
+        if: always() && github.ref_name != 'main'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: visual-diffs-${{ github.sha }}
+          path: |
+            apps/desktop/test-results/**/*-diff.png
+            apps/desktop/test-results/**/*-actual.png
+            apps/desktop/test-results/**/*-expected.png
+          retention-days: 14
+          overwrite: true
+          if-no-files-found: ignore
+
+  installers:
+    if: inputs.suite == 'installers'
+    name: PowerShell installer tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      # Windows PowerShell 5.1 as well as pwsh 7: install.ps1 is delivered via
+      # `irm | iex` into whatever shell the user already has, and 5.1 is what
+      # ships with Windows. A construct that only parses under 7 is a broken
+      # installer for most of the people hitting it.
+      - name: 8.3 short-path normalization (pwsh 7)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-install-ps1-longpath.ps1
+
+      - name: 8.3 short-path normalization (Windows PowerShell 5.1)
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/test-install-ps1-longpath.ps1
+
+      - name: Managed Node user PATH migration
+        if: "!cancelled()"
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/ci/test_install_ps1_path_migration.ps1
+
+  upgrade:
+    if: inputs.suite == 'upgrade'
+    name: Test ${{ matrix.route }} upgrade
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        route: ${{ fromJSON(inputs.route == 'both' && '["update","installer"]' || inputs.route == 'update' && '["update"]' || '["installer"]') }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select starting revision
+        id: start
+        env:
+          REF: ${{ inputs.install-ref }}
+        run: |
+          if [[ -z "$REF" ]]; then REF=$(jq -er .dashboard.upstream deploy/overlay.json); fi
+          [[ "$REF" =~ ^([0-9a-f]{40}|v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?)$ ]] || exit 1
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare the unprivileged sandbox on the disposable runner
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap slirp4netns uidmap util-linux
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Test installation and upgrade
+        env:
+          ROUTE: ${{ matrix.route }}
+          REF: ${{ steps.start.outputs.ref }}
+          HERMES_E2E_LOG_DIR: ${{ runner.temp }}/e2e-logs
+        run: tests/install/install-update-e2e.sh --route "$ROUTE" --install-ref "$REF"
+
+      - name: Upload installer logs
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: install-e2e-${{ matrix.route }}-${{ github.sha }}
+          path: ${{ runner.temp }}/e2e-logs
+          retention-days: 14
+          if-no-files-found: ignore
+
+  docs:
+    if: inputs.suite == 'docs'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: grab npm 12
+        run: |
+          npm i -g npm@12
+
+      - name: Install website dependencies
+        uses: ./.github/actions/retry
+        with:
+          command: npm ci
+          working-directory: website
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.11"
+
+      - name: Install ascii-guard
+        uses: ./.github/actions/retry
+        with:
+          command: python -m pip install ascii-guard==2.3.0 pyyaml==6.0.3
+
+      - name: Extract skill metadata for dashboard
+        run: python3 website/scripts/extract-skills.py
+
+      - name: Regenerate per-skill docs pages + catalogs
+        run: python3 website/scripts/generate-skill-docs.py
+
+      - name: Lint docs diagrams
+        run: npm run lint:diagrams
+        working-directory: website
+
+      - name: Build Docusaurus
+        # Build only the default (en) locale in CI.
+        # Same pattern Docusaurus uses internally (build:fast --locale en).
+        run: npm run build:fast
+        working-directory: website
+
+  containers:
+    if: inputs.suite == 'containers'
+    name: Dockerfiles and shell scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: hadolint
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
+        with:
+          dockerfile: Dockerfile
+          config: .hadolint.yaml
+          failure-threshold: warning
+
+      - name: Lint CapRover recipe
+        if: "!cancelled()"
+        uses: hadolint/hadolint-action@54c9adbab1582c2ef04b2016b760714a4bfde3cf # v3.1.0
+        with:
+          dockerfile: Dockerfile.caprover
+          config: .hadolint.yaml
+          failure-threshold: warning
+
+      - name: shellcheck
+        if: "!cancelled()"
+        uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # v2.0.0
+        env:
+          # Severity = error: SC1091 (can't follow sourced script) is info-
+          # level and would otherwise fail when the venv activate script
+          # doesn't exist at lint time.
+          SHELLCHECK_OPTS: --severity=error
+        with:
+          scandir: ./docker
+
+  dependencies:
+    if: inputs.suite == 'dependencies'
+    name: uv lock --check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
+        with:
+          # Pinned: unpinned setup-uv fetches a 'latest' manifest from
+          # raw.githubusercontent.com every job; transient fetch failures
+          # fail the job (2026-07-28 incident). Keep in sync with tests.yml.
+          version: "0.9.28"
+
+      - name: Verify uv.lock is up-to-date
+        run: |
+          # Only retry transient registry errors. A stale lock fails immediately.
+          for delay in 5 15 0; do
+            if uv lock --check >lock-check.log 2>&1; then
+              cat lock-check.log
+              exit 0
+            fi
+            cat lock-check.log
+            if ! grep -qiE 'Request failed after|Failed to fetch|error sending request|connection (reset|closed)|timed out' lock-check.log; then
+              echo "::error::Lock check failed. For a stale lock, sync with the target branch, run uv lock and commit uv.lock."
+              exit 1
+            fi
+            if (( delay )); then
+              echo "::warning::Registry unreachable, retrying in ${delay}s"
+              sleep "$delay"
+            fi
+          done
+          echo "::error::Registry unreachable after 3 attempts. Re-run this job."
+          exit 1

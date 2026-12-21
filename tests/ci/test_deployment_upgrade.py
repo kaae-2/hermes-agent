@@ -217,7 +217,7 @@ def test_installer_dispatch_works_without_fork_tags(tmp_path):
     import yaml
 
     root = ROOT
-    job = yaml.safe_load((root / ".github/workflows/install-e2e.yml").read_text())["jobs"]["e2e"]
+    job = yaml.safe_load((root / ".github/workflows/compatibility.yml").read_text())["jobs"]["upgrade"]
     step = next(s for s in job["steps"] if s.get("id") == "start")
     pin = json.loads((root / "deploy/overlay.json").read_bytes())["dashboard"]["upstream"]
     output = tmp_path / "outputs"

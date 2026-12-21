@@ -214,6 +214,10 @@ def main() -> int:
     else:
         files = sys.stdin.read().splitlines()
     lanes = classify(files, regular_edits=regular_edits)
+    # Workflow-only edits exercise the packaging checks without starting a
+    # dependency scan. An uncertain diff still verifies both dependency sets.
+    lanes["manifest"] = not files or bool({"uv.lock", "pyproject.toml"}.intersection(files))
+    lanes["lockfiles"] = lanes["manifest"] or any(os.path.basename(f) == "package-lock.json" for f in files)
     out = "\n".join([
         *(f"{key}={str(value).lower()}" for key, value in lanes.items()),
         f"ci_review_files={json.dumps(ci_review_files(files))}",

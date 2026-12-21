@@ -211,22 +211,6 @@ def ci_jobs():
     return yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
 
 
-def test_required_gate_checks_every_lane_and_rejects_cancelled_jobs(tmp_path, ci_jobs):
-    if not shutil.which("bash") or not shutil.which("jq"):
-        pytest.skip("CI gate requires bash and jq")
-
-    gate = ci_jobs["all-checks-pass"]
-    assert set(gate["needs"]) == ci_jobs.keys() - {"all-checks-pass"}
-
-    for result in ("success", "skipped", "failure", "cancelled", "unknown"):
-        results = ["success", result]
-        proc = subprocess.run(
-            ["bash", "-eo", "pipefail", "-c", gate["steps"][0]["run"]],
-            env={**os.environ, "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"), "RESULTS": json.dumps(results), "DETECT": "success"},
-        )
-        assert (proc.returncode == 0) == (result in ("success", "skipped"))
-
-
 @pytest.mark.skipif(not shutil.which("bash"), reason="Review gate requires bash")
 @pytest.mark.parametrize("labels,api_status,allowed", [
     ("other\nci-reviewed", 0, True),
@@ -276,33 +260,43 @@ def test_pnpm_recipe_inputs_select_the_existing_dashboard_lane():
         assert not lanes["python"], name
 
 
-def test_detector_passes_each_test_file_to_exactly_one_slice(ci_jobs, tmp_path):
-    if not shutil.which("bash"):
-        pytest.skip("CI detector requires bash")
-    root = _PATH.parents[2]
-    output = tmp_path / "outputs"
-    step = next(s for s in ci_jobs["detect"]["steps"] if s.get("id") == "slices")
-    assert "steps.classify.outputs.python" in step["if"]
-    assert "steps.slices.outputs.matrix" in ci_jobs["detect"]["outputs"]["test_matrix"]
-    assert "needs.detect.outputs.test_matrix" in ci_jobs["tests"]["with"]["test_matrix"]
-    subprocess.run(["bash", "-e", "-c", step["run"]], cwd=root, check=True,
-                   env={**os.environ, "GITHUB_OUTPUT": str(output), "HERMES_TEST_PATHS": "tests/ci"})
-    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-    slices = json.loads(values["matrix"])["slice"]
-    assert len(slices) == int(values["count"])
-    paths = [path for group in slices for path in group["files"].split(":") if path]
-    assert sorted(paths) == sorted(p.relative_to(root).as_posix() for p in (root / "tests/ci").glob("test_*.py"))
+
+def test_only_selected_compatibility_suite_can_run():
+    folder = _PATH.parents[2] / ".github/workflows"
+    manual = yaml.safe_load((folder / "compatibility.yml").read_text())
+    events = manual[True]
+    assert set(events) == {"workflow_dispatch"}
+    options = events["workflow_dispatch"]["inputs"]["suite"]["options"]
+    assert set(options) == set(manual["jobs"])
+    for suite, job in manual["jobs"].items():
+        assert job["if"] == f"inputs.suite == '{suite}'"
+    for path in folder.glob("*.y*ml"):
+        triggers = yaml.safe_load(path.read_text())[True]
+        assert "schedule" not in triggers
+        if path.name != "ci.yml":
+            assert not {"push", "pull_request"}.intersection(triggers)
 
 
-@pytest.mark.skipif(not all(map(shutil.which, ("bash", "jq"))), reason="Linux timing merge")
-def test_timing_cache_rejects_partial_uploads(ci_jobs, tmp_path):
-    steps = ci_jobs["all-checks-pass"]["steps"]
-    merge = next(s for s in steps if s.get("id") == "merge")
-    for n in (1, 2):
-        folder = tmp_path / "durations" / str(n)
-        folder.mkdir(parents=True)
-        (folder / "test_durations.json").write_text(json.dumps({f"test_{n}.py": n}))
-        proc = subprocess.run(["bash", "-e", "-c", merge["run"]], cwd=tmp_path,
-                              env={**os.environ, "SLICES": "2"})
-        assert (proc.returncode == 0) == (n == 2)
-    assert json.loads((tmp_path / "test_durations.json").read_text()) == {"test_1.py": 1, "test_2.py": 2}
+def test_push_filters_include_all_pinned_build_inputs():
+    from deploy.package import PNPM_INPUTS, PNPM_OPTIONAL
+    from fnmatch import fnmatchcase
+
+    workflow = _PATH.parents[2] / ".github/workflows/ci.yml"
+    paths = yaml.safe_load(workflow.read_text())[True]["push"]["paths"]
+    for path in (*PNPM_INPUTS, *PNPM_OPTIONAL, "deploy/overlay.json", "web/src/main.ts", "apps/shared/index.ts"):
+        assert any(fnmatchcase(path, pattern) for pattern in paths), path
+    assert not any(fnmatchcase("docs/usage.md", pattern) for pattern in paths)
+
+
+@pytest.mark.parametrize("filename,manifest,scan", [
+    (".github/workflows/ci.yml", "false", "false"),
+    ("plugins/a/package-lock.json", "false", "true"),
+    ("uv.lock", "true", "true"),
+    ("", "true", "true"),
+])
+def test_dependency_work_follows_actual_inputs(filename, manifest, scan):
+    result = subprocess.check_output(
+        ["python3", str(_PATH)], text=True, input=filename, env={"PATH": os.environ["PATH"]}
+    )
+    fields = dict(line.split("=", 1) for line in result.splitlines())
+    assert (fields["manifest"], fields["lockfiles"]) == (manifest, scan)

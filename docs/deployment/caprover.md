@@ -68,10 +68,19 @@ upstream SHA-256, installs the web workspace and its dependencies with a
 frozen lockfile, runs the API tests and builds with the tracked favicon.
 No local Node or pnpm installation is needed.
 
-On a fork with Actions available, run CI manually with a reviewed
-`dashboard_candidate` to run only the dashboard probe. The job reports
-its own result and skips the aggregate gate. An empty input preserves the
-full manual run. Probes use a separate concurrency group.
+The fork runs **Fork checks** on pull requests and on main pushes touching
+deployment, dependency or CI inputs. The Linux job runs the fork tests
+and verifies affected artifacts. Pull requests retain history, supply-chain
+and sensitive-change review. After applying the ci-reviewed label, rerun
+the failed review job. Dependency changes also trigger OSV. No scheduled
+workflows run.
+
+Dispatch Fork checks with a reviewed `dashboard_candidate` to probe only
+that upstream revision. An empty input verifies the pinned artifacts.
+For broader validation use **Compatibility tests** and select one suite,
+for example `gh workflow run compatibility.yml -f suite=native` before
+a cross-platform release. Run the relevant suites before merging runtime,
+desktop or installer changes.
 
 The verifier prefers local tags and commits. It fetches missing targets from
 `NousResearch/hermes-agent` into a temporary bare repository. It prints the
@@ -107,7 +116,7 @@ alone and never deploys.
 The [v0.17 alerts patch](../../backports/readable-alerts-v017/RECEIPT.md)
 has its own public source commit, patch digest and output manifest digest.
 Run `bash backports/readable-alerts-v017/verify.sh public` with Git, Bash,
-jq, sha256sum and uv. A lock change runs both existing CI jobs. If the patch
+jq, sha256sum and uv. Changing the overlay pin runs both checks. If the patch
 fails to apply, reverse, match all four output hashes or pass its offline
 tests, stop and review the port against the new base. Keep the original
 staged-input receipt separate. This patch is never applied to the CapRover

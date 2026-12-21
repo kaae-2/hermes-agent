@@ -1,53 +1,55 @@
-name: CI
-
-# Detect affected areas once. Branch protection only needs the final
-# all-checks-pass job, which aggregates every selected check.
-#
-# SECURITY: this workflow runs PR-controlled actions, workflows, and code.
-# Do not add ``secrets: inherit`` or GitHub App credentials here.
+name: Fork checks
 
 on:
   pull_request:
+  push:
+    branches: [main]
+    paths:
+      - '.github/**'
+      - 'deploy/**'
+      - 'backports/readable-alerts-v017/**'
+      - 'web/**'
+      - 'apps/shared/**'
+      - 'Dockerfile.caprover*'
+      - '.dockerignore*'
+      - 'captain-definition*'
+      - 'package.json'
+      - 'package-lock.json'
+      - '**/package-lock.json'
+      - '.npmrc'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'pm/lock.json'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'scripts/build/**'
+      - 'scripts/vitest-worker-slots.mjs'
+      - 'scripts/ci/**'
+      - 'tests/ci/**'
   workflow_dispatch:
     inputs:
       dashboard_candidate:
-        description: Reviewed upstream dashboard tag or full SHA. Leave blank for full CI.
+        description: Optional upstream dashboard tag or full SHA to probe in isolation
         type: string
-        required: false
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ inputs.dashboard_candidate && 'probe' || 'checks' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: fork-${{ github.ref }}-${{ inputs.dashboard_candidate || 'checks' }}
+  cancel-in-progress: true
 
 jobs:
-  # ─────────────────────────────────────────────────────────────────────
-  # detect: run the classifier once. Every downstream job reads its outputs
-  # to decide whether to run. Uncertain diffs run every lane.
-  # ─────────────────────────────────────────────────────────────────────
   detect:
-    name: Detect affected areas
+    name: Verify fork
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     outputs:
-      caprover: ${{ steps.classify.outputs.caprover }}
-      backport: ${{ steps.classify.outputs.backport }}
+      lockfiles: ${{ steps.classify.outputs.lockfiles }}
       python: ${{ steps.classify.outputs.python }}
-      test_matrix: ${{ steps.slices.outputs.matrix }}
-      slice_count: ${{ steps.slices.outputs.count }}
-      frontend: ${{ steps.classify.outputs.frontend }}
-      js_matrix: ${{ steps.workspaces.outputs.matrix }}
-      site: ${{ steps.classify.outputs.site }}
       scan: ${{ steps.classify.outputs.scan }}
       deps: ${{ steps.classify.outputs.deps }}
-      uv_lock: ${{ steps.classify.outputs.uv_lock }}
       npm_lock: ${{ steps.classify.outputs.npm_lock }}
-      installer: ${{ steps.classify.outputs.installer }}
-      docker_meta: ${{ steps.classify.outputs.docker_meta }}
       mcp_catalog: ${{ steps.classify.outputs.mcp_catalog }}
       ci_review: ${{ steps.classify.outputs.ci_review }}
       ci_review_files: ${{ steps.classify.outputs.ci_review_files }}
@@ -94,62 +96,23 @@ jobs:
           echo "No reliable diff, running full validation"
           python3 scripts/ci/classify_changes.py </dev/null
 
-      - name: Restore duration cache
-        if: steps.classify.outputs.python == 'true'
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: test_durations.json
-          key: test-durations
-          restore-keys: test-durations-
-      - name: Balance Python test files
-        if: steps.classify.outputs.python == 'true'
-        id: slices
-        run: |
-          matrix=$(python3 scripts/run_tests_parallel.py --generate-slices 6)
-          count=$(jq -er '.slice | length | select(. > 0)' <<< "$matrix")
-          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          echo "count=$count" >> "$GITHUB_OUTPUT"
 
-      - name: Group workspace checks
-        if: steps.classify.outputs.frontend == 'true'
-        id: workspaces
-        run: |
-          node <<'NODE' >> "$GITHUB_OUTPUT"
-          const {execFileSync} = require("node:child_process");
-          // Discover all workspaces, including links missing from a partial install.
-          const packages = JSON.parse(execFileSync("npm", ["query", ".workspace", "--package-lock-only"]));
-          const checks = [];
-          for (const {location, scripts = {}} of packages) {
-            const split = Object.keys(scripts).filter(key => /^check:.+/.test(key));
-            if (!split.length && scripts.check) split.push("check");
-            for (const script of split) checks.push([location, script]);
-          }
-          checks.sort();
-          if (!checks.length) throw Error("No workspace checks found");
-          // Keep adjacent desktop UI shards on separate runners.
-          const group = Array.from({length: Math.min(4, checks.length)},
-            (_, i) => ({index: i + 1, checks: []}));
-          checks.forEach((check, i) => group[i % group.length].checks.push(check));
-          console.log("matrix=" + JSON.stringify({group}));
-          NODE
-
-  # ─────────────────────────────────────────────────────────────────────
-  # Lane-gated sub-workflows. Each runs in parallel after detect finishes.
-  # Skipped workflows (if condition is false) don't spin up runners.
-  # ─────────────────────────────────────────────────────────────────────
-  caprover:
-    name: CapRover dashboard
-    needs: detect
-    if: needs.detect.outputs.caprover == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
+        if: "!inputs.dashboard_candidate"
         with:
-          persist-credentials: false
-      - name: Build the package and smoke-test the dashboard and gateway offline
+          version: "0.9.28"
+          enable-cache: false
+      - name: Test fork packaging and CI contracts
+        if: "!inputs.dashboard_candidate"
+        run: uv run --no-project --python 3.11 --with pytest --with pyyaml python -m pytest -q -o addopts= --noconftest tests/ci
+      - name: Verify dependency lock on manifest changes
+        if: steps.classify.outputs.manifest == 'true'
+        run: uv lock --check
+      - name: Verify readable alerts against the public fixture
+        if: steps.classify.outputs.backport == 'true'
+        run: bash backports/readable-alerts-v017/verify.sh public
+      - name: Build and smoke-test the pinned dashboard
+        if: steps.classify.outputs.caprover == 'true'
         env:
           CANDIDATE: ${{ inputs.dashboard_candidate }}
         run: |
@@ -160,111 +123,126 @@ jobs:
           git fetch --no-tags --depth=1 origin "$base"
           bash deploy/verify.sh
 
-  backport:
-    name: Readable alerts on v0.17
-    needs: detect
-    if: needs.detect.outputs.backport == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
-        with:
-          version: "0.9.28"
-      - name: Test patch against the pinned public compatibility fixture
-        run: bash backports/readable-alerts-v017/verify.sh public
-
-  tests:
-    name: Python tests
-    needs: detect
-    if: needs.detect.outputs.python == 'true'
-    uses: ./.github/workflows/tests.yml
-    with:
-      test_matrix: ${{ needs.detect.outputs.test_matrix }}
-
-  # macOS + Windows lanes. The main `tests` lane above is Linux-only, and
-  # the OS-marked tests it collects are skipped there by design (see the
-  # `_OS_MARKS` comment in tests/conftest.py) — this is where they run.
-  # Same `python` lane gate: if no Python changed, neither runs.
-  tests-os:
-    name: OS-specific tests
-    needs: detect
-    if: needs.detect.outputs.python == 'true'
-    uses: ./.github/workflows/tests-os.yml
-
-  lint:
-    name: Python lints
-    needs: detect
-    if: needs.detect.outputs.python == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # v8.2.0
-        with:
-          version: "0.9.28"
-      - uses: ./.github/actions/retry
-        with:
-          command: uv tool install ruff
-      - run: ruff check .
-      - name: Windows footguns
-        if: "!cancelled()"
-        run: python3 scripts/check-windows-footguns.py --all
-
-  js-tests:
-    name: JS & TS checks
-    needs: detect
-    if: needs.detect.outputs.frontend == 'true'
-    uses: ./.github/workflows/js-tests.yml
-    with:
-      js_matrix: ${{ needs.detect.outputs.js_matrix }}
-
-  installer-tests:
-    name: Installer tests
-    needs: detect
-    # Windows-only, and only for PRs that touch install.ps1 or its tests.
-    if: needs.detect.outputs.installer == 'true'
-    uses: ./.github/workflows/installer-tests.yml
-
-  docs-site:
-    name: Docs Site
-    needs: detect
-    if: needs.detect.outputs.site == 'true'
-    uses: ./.github/workflows/docs-site-checks.yml
-
   history-check:
-    name: Check PR history and supply chain
     needs: detect
     if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/supply-chain-audit.yml
-    with:
-      scan: ${{ needs.detect.outputs.scan == 'true' }}
-      deps: ${{ needs.detect.outputs.deps == 'true' }}
-      check_contributors: ${{ needs.detect.outputs.python == 'true' }}
-      npm_lock: ${{ needs.detect.outputs.npm_lock == 'true' }}
+    name: History, dependency changes and critical risks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    outputs:
+      critical_findings: ${{ steps.scan.outputs.found }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-  uv-lockfile:
-    name: Check uv.lock
-    needs: detect
-    # Gated: `uv lock --check` re-resolves the whole dependency graph against
-    # PyPI, so on every PR it spent a network round-trip — and, on a registry
-    # blip, a blocking red X — for diffs that cannot desync the lockfile
-    # (docs, frontend, prose). Only pyproject.toml / uv.lock can. A
-    # CI configuration change still forces it on via the classifier.
-    if: needs.detect.outputs.uv_lock == 'true'
-    uses: ./.github/workflows/uv-lockfile-check.yml
+      # Run the scans before executing any checked-out Python scripts. Each
+      # independent check must still run after failures in the other checks.
+      - name: Scan diff for critical patterns
+        id: scan
+        if: needs.detect.outputs.scan == 'true'
+        run: |
+          set -euo pipefail
 
-  docker-lint:
-    name: Lint Docker scripts
-    needs: detect
-    if: needs.detect.outputs.docker_meta == 'true'
-    uses: ./.github/workflows/docker-lint.yml
+          # Added lines only, excluding lockfiles.
+          # Three-point diff (base...head) diffs from the merge base to HEAD,
+          # so only changes introduced by this PR are included — not changes
+          # that landed on main after the PR branched off.
+          DIFF=$(git diff "$BASE"..."$HEAD_SHA" -- . ':!uv.lock' ':!*.lock' ':!package-lock.json' ':!yarn.lock')
+
+          CHANGED=$(git diff --diff-filter=d --name-only "$BASE"..."$HEAD_SHA")
+          FINDINGS=()
+
+          # --- .pth files (auto-execute on Python startup) ---
+          # The exact mechanism used in the litellm supply chain attack:
+          # https://github.com/BerriAI/litellm/issues/24512
+          PTH_FILES=$(echo "$CHANGED" | grep '\.pth$' || true)
+          if [ -n "$PTH_FILES" ]; then
+            FINDINGS+=("- Python .pth added or modified")
+          fi
+
+          # --- base64 decode + exec/eval on the same line (the litellm attack pattern) ---
+          B64_EXEC_HITS=$(echo "$DIFF" | grep -n '^+' | grep -iE 'base64\.(b64decode|decodebytes|urlsafe_b64decode)' | grep -iE 'exec\(|eval\(' | head -10 || true)
+          if [ -n "$B64_EXEC_HITS" ]; then
+            FINDINGS+=("- Base64 decoding combined with exec or eval")
+          fi
+
+          # --- subprocess with encoded/obfuscated command argument ---
+          PROC_HITS=$(echo "$DIFF" | grep -n '^+' | grep -E 'subprocess\.(Popen|call|run)\s*\(' | grep -iE 'base64|\\x[0-9a-f]{2}|chr\(' | head -10 || true)
+          if [ -n "$PROC_HITS" ]; then
+            FINDINGS+=("- Encoded subprocess command")
+          fi
+
+          # --- Install-hook files (setup.py/sitecustomize/usercustomize/__init__.pth) ---
+          # These execute during pip install or interpreter startup.
+          # Anchored at repo root: only the top-level setup.py/setup.cfg run during
+          # `pip install`, and only top-level sitecustomize.py/usercustomize.py are
+          # auto-loaded by the interpreter via site.py. Any nested file with the
+          # same name (e.g. hermes_cli/setup.py — the CLI setup wizard) is unrelated
+          # and produced false positives that trained reviewers to ignore the scanner.
+          SETUP_HITS=$(echo "$CHANGED" | grep -E '^(setup\.py|setup\.cfg|sitecustomize\.py|usercustomize\.py|__init__\.pth)$' || true)
+          if [ -n "$SETUP_HITS" ]; then
+            FINDINGS+=("- Install hook added or modified")
+          fi
+
+          if (( ${#FINDINGS[@]} )); then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            printf '%s\n' "${FINDINGS[@]}" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check for unbounded PyPI deps
+        if: "!cancelled() && needs.detect.outputs.deps == 'true'"
+        run: |
+          set -euo pipefail
+
+          # Only check added lines in pyproject.toml
+          PATCH=$(git diff "$BASE"..."$HEAD_SHA" -- pyproject.toml)
+          ADDED=$(echo "$PATCH" | grep '^+' | grep -v '^+++' || true)
+
+          if [ -z "$ADDED" ]; then
+            exit 0
+          fi
+
+          # Match PyPI dep specs that have >= and no < ceiling.
+          # Pattern: "package>=version" without a following ",<" bound.
+          # Excludes git+ URLs (which use commit SHAs) and comments.
+          UNBOUNDED=$(echo "$ADDED" | grep -oE '"[a-zA-Z0-9_-]+(\[[^\]]*\])?>=[ 0-9.]+"' | grep -v ',<' || true)
+
+          if [ -n "$UNBOUNDED" ]; then
+            echo "::error::PyPI dependencies require an upper bound below the next major version."
+            printf '%s\n' "$UNBOUNDED" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Reject unrelated histories
+        if: "!cancelled()"
+        run: |
+          # The synthetic PR merge has main as a parent even when the head
+          # has unrelated history. Check the actual branch tip instead.
+          if ! git merge-base origin/main "$HEAD_SHA"; then
+            echo "::error::This PR has no common ancestor with main. Reapply the changes on a branch based on main."
+            exit 1
+          fi
+
+      - name: Check contributor mappings
+        if: "!cancelled() && needs.detect.outputs.python == 'true'"
+        run: python3 scripts/audit_pr_attribution.py
+
+      # Reuse the full history checkout. Compare the PR itself, excluding
+      # changes on the target branch since the PR was opened.
+      - name: Summarize npm dependency changes
+        if: "!cancelled() && needs.detect.outputs.npm_lock == 'true'"
+        run: |
+          merge_base=$(git merge-base "$BASE" "$HEAD_SHA")
+          python3 scripts/ci/lockfile_diff.py --base "$merge_base" --head "$HEAD_SHA" \
+            --output "$GITHUB_STEP_SUMMARY"
 
   review-labels:
     name: Review label gate
@@ -306,70 +284,21 @@ jobs:
           fi
 
   osv-scanner:
-    name: OSV scan
+    needs: detect
+    if: needs.detect.outputs.lockfiles == 'true'
     permissions:
       contents: read
       actions: read
-      security-events: write # SARIF upload
-    needs: detect
-    if: needs.detect.outputs.uv_lock == 'true' || needs.detect.outputs.npm_lock == 'true'
-    uses: ./.github/workflows/osv-scanner.yml
-
-  # Required check. A cancelled runner must never count as a successful test.
-  all-checks-pass:
-    name: All required checks pass
-    needs:
-      - detect
-      - caprover
-      - backport
-      - tests
-      - tests-os
-      - lint
-      - js-tests
-      - installer-tests
-      - docs-site
-      - history-check
-      - uv-lockfile
-      - docker-lint
-      - review-labels
-      - osv-scanner
-    if: always() && !inputs.dashboard_candidate
-    runs-on: ubuntu-latest
-    permissions: {}
-    timeout-minutes: 5
-    steps:
-      - name: Evaluate job results
-        env:
-          # The full needs object includes the file matrix and exceeds Linux's
-          # single-variable limit on this repository. Only pass the results.
-          RESULTS: ${{ toJSON(needs.*.result) }}
-          DETECT: ${{ needs.detect.result }}
-        run: |
-          jq -r 'group_by(.)[] | "- \(.[0]) — \(length)"' <<< "$RESULTS" >> "$GITHUB_STEP_SUMMARY"
-          jq -e 'env.DETECT == "success" and length > 0 and all(.[]; . == "success" or . == "skipped")' <<< "$RESULTS"
-
-      # Reuse the aggregate runner. Never replace a complete cache with a partial upload.
-      - name: Download slice timings
-        id: timings
-        if: github.ref == 'refs/heads/main' && needs.tests.result == 'success'
-        continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: test-durations-slice-*
-          path: durations
-      - name: Merge timings
-        id: merge
-        if: steps.timings.outcome == 'success'
-        continue-on-error: true
-        env:
-          SLICES: ${{ needs.detect.outputs.slice_count }}
-        run: |
-          jq -es 'select(length == (env.SLICES|tonumber) and all(.[]; type == "object")) | add' \
-            durations/*/test_durations.json > test_durations.json
-      - name: Cache balanced test timings
-        if: steps.merge.outcome == 'success'
-        continue-on-error: true
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: test_durations.json
-          key: test-durations-${{ github.run_id }}-${{ github.run_attempt }}
+      security-events: write
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@9a498708959aeaef5ef730655706c5a1df1edbc2 # v2.3.8
+    with:
+      # Scan explicit lockfiles rather than recursing, so we only look at
+      # the five sources of truth and skip vendored / test / worktree dirs.
+      scan-args: |-
+        --lockfile=uv.lock
+        --lockfile=package-lock.json
+        --lockfile=website/package-lock.json
+        --lockfile=plugins/platforms/photon/sidecar/package-lock.json
+        --lockfile=scripts/whatsapp-bridge/package-lock.json
+      results-file-name: osv-results.sarif
+      fail-on-vuln: false

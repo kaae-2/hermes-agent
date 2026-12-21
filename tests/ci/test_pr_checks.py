@@ -144,7 +144,7 @@ def test_pr_audit_keeps_findings_and_independent_failures(repo):
     ci = jobs("ci.yml")
     audit = ci["history-check"]
     assert audit["if"] == "github.event_name == 'pull_request'"
-    workflow = jobs(Path(audit["uses"]).name)["scan"]
+    workflow = audit
     gate = ci["review-labels"]
     assert "history-check" in gate["needs"] and "always()" in gate["if"]
     assert "needs.history-check.outputs.critical_findings" in gate["if"]
